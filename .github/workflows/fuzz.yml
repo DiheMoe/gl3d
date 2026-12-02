@@ -30,10 +30,10 @@ jobs:
     env:
       FUZZTIME: ${{ inputs.fuzztime || '10m' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # 不用 setup-go 自带的缓存,因为它缓存整个 GOCACHE,会和下面单独保存的语料混在一起
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: stable
           cache: false
@@ -47,7 +47,7 @@ jobs:
       # 就会被删除,所以要每天跑,每周跑一次可能每次都从头开始。类型对不上的旧条目 Go 会
       # 跳过,改了 fuzz 函数的参数也不用清缓存
       - name: Restore the corpus
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ steps.corpus.outputs.dir }}
           key: fuzz-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -66,7 +66,7 @@ jobs:
       # 发现崩溃时语料照样保存,积累的覆盖不丢
       - name: Save the corpus
         if: ${{ !cancelled() }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ steps.corpus.outputs.dir }}
           key: fuzz-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -75,7 +75,7 @@ jobs:
       # 用 go test -run=<目标名>/<文件名> 复现。没有文件说明失败与输入无关
       - name: Upload crashing inputs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: crashers-${{ matrix.target }}
           path: testdata/fuzz/${{ matrix.target }}

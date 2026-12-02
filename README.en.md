@@ -10,7 +10,7 @@ Pure-Go MPEG Layer III (MP3) decoder — MPEG-1, MPEG-2 and MPEG-2.5, streaming,
 go get github.com/DiheMoe/gl3d
 ```
 
-gl3d requires Go 1.27 or later.
+Requires Go 1.27 or later.
 
 ## Usage
 
@@ -34,7 +34,7 @@ for {
 }
 ```
 
-`NewDecoder` reads sequentially from any `io.Reader`. `ReadPCM` writes interleaved `float64` samples at full scale 1.0 and returns the number of sample frames it wrote. Samples are not clipped and may exceed ±1. The part of the buffer after the delivered sample frames may be overwritten. `SampleRate` and `Channels` report the stream's own sample rate and channel count, because gl3d does not resample or remix.
+`ReadPCM` writes interleaved `float64` samples at full scale 1.0, without clipping, and returns the number of sample frames it wrote. The part of the buffer after the delivered sample frames may be overwritten. `SampleRate` and `Channels` give the output sample rate and channel count.
 
 ### Seeking and length
 
@@ -44,9 +44,7 @@ pos := d.Position()       // index of the next sample frame to be delivered
 n, err := d.Length(ctx)   // total sample frames, -1 when unknown
 ```
 
-Positions count sample frames and exclude what gapless trimming removes. On an intact stream, the output after a seek is bit-identical to decoding from the start up to the same position. Seeking forward works on any `io.Reader`. Seeking backward needs the input to implement `io.Seeker` and to be able to seek (a pipe cannot), otherwise `Seek` returns `ErrNotSeekable`.
-
-When the stream declares its frame count in a Xing/Info or VBRI header, `Length` computes the result without reading. Otherwise it scans to the end of the stream if the input implements `io.Seeker`, and returns -1 until the end has been decoded if it does not.
+Positions count sample frames and exclude what gapless trimming removes. Seeking forward works on any `io.Reader`. Seeking backward needs an `io.Seeker` that can seek, otherwise `Seek` returns `ErrNotSeekable`. When the stream does not declare its frame count, `Length` scans to the end, and returns -1 if the input cannot seek.
 
 ### Following format changes
 
@@ -55,17 +53,16 @@ d, err := gl3d.NewDecoder(ctx, r, gl3d.FollowFormat())
 ...
 n, err := d.ReadPCM(ctx, buf)
 if errors.Is(err, gl3d.ErrFormatChanged) {
-	// everything before the change has been delivered,
 	// d.SampleRate() and d.Channels() now report the new format
 	continue
 }
 ```
 
-With `gl3d.FollowFormat()` the decoder follows a change of MPEG version, sample rate or channel count in the middle of the stream. `ReadPCM` returns `ErrFormatChanged` once at each change, and it does not end decoding. A frame of a different format must be confirmed by the frame after it. A lone frame of a different format is handled as in the table below. In a free format stream the frames of the new format must have the same length as before.
+With `gl3d.FollowFormat()`, when the MPEG version, sample rate or channel count changes in the middle of the stream, `ReadPCM` returns `ErrFormatChanged` once and then continues in the new format.
 
 ## Input and decoding modes
 
-Decoding is lenient by default, so problems in the stream are skipped or concealed. With `gl3d.Strict()` they are errors instead. The table lists what each mode does with each kind of input.
+Decoding is lenient by default and skips or conceals problems in the stream. With `gl3d.Strict()` they are returned as errors.
 
 | Input | Lenient (default) | Strict |
 |---|---|---|
@@ -77,19 +74,19 @@ Decoding is lenient by default, so problems in the stream are skipped or conceal
 | ID3v2.2, 2.3 and 2.4 tags at the start | Skipped | Skipped |
 | ID3v1, TAG+, APEv1/v2, Lyrics3 v1/v2 and ID3v2 tags after the audio | Skipped and listed in `Report.TrailingTags` | Same |
 | Xing/Info or VBRI header in the first frame | Frame count read. The frame is not decoded as audio | Same |
-| LAME tag, including the one FFmpeg writes | Encoder delay trimmed from the start. Padding trimmed from the end when the frame count is known | Same |
-| LAME tag whose CRC does not match | Frame count and LAME fields ignored, so the output keeps the encoder delay and padding. FFmpeg and mpg123 still trim them | Same |
+| LAME tag | Encoder delay trimmed from the start. Padding trimmed from the end when the frame count is known | Same |
+| LAME tag whose CRC does not match | Frame count and LAME fields ignored, no gapless trimming | Same |
 | VBRI delay field and iTunSMPB | Ignored | Ignored |
 | Up to 64 KiB of non-tag data before the first frame | Skipped | Skipped |
-| Stream starting mid-way, as cuts made without re-encoding do | Granules whose main data begins before the start decode as silence, so the length is kept | Same |
+| Stream starting mid-way | Granules whose main data begins before the start are output as silence | Same |
 | Empty input, only tags, or up to 64 KiB of other data and no frame | `ErrNoAudio` | `ErrNoAudio` |
 | More than 64 KiB of non-tag data before the first frame | `LimitError` | `LimitError` |
-| Free format Layer III (a bit rate outside the tables) | Decoded. The frame length is taken from the distance between frame headers, so at least two frames are needed | Same |
+| Free format Layer III | Decoded, at least two frames needed | Same |
 | Layer I or Layer II | `UnsupportedError` when the first frame is one. Later frames skipped | `UnsupportedError` |
-| Non-zero emphasis, including the reserved value | Decoded without de-emphasis, as FFmpeg does. The first frame's value is in `Report.Emphasis` | `UnsupportedError` |
+| Non-zero emphasis, including the reserved value | Decoded without de-emphasis. The first frame's value is in `Report.Emphasis` | `UnsupportedError` |
 | Change of MPEG version, sample rate or channel count mid-stream, or free format frames mixed with table bit rate frames | Frames whose format differs from the first frame skipped. With `FollowFormat` the first three kinds of change are followed | `UnsupportedError`. With `FollowFormat` the first three kinds of change are followed |
 | Junk between frames or after the audio, including damaged frame headers and ICY metadata blocks | Skipped. Decoding resumes at the next frame or tag | `CorruptError` |
-| MP4, MPEG-TS, WAV and other containers | Not parsed. Container bytes count as data before the first frame or as junk | Same |
+| MP4, MPEG-TS, WAV and other containers | Not parsed. Container bytes are handled as data before the first frame or as junk | Same |
 | Tags between frames, including the Xing/Info/VBRI frames of concatenated files | Skipped | `CorruptError` |
 | Frame whose CRC does not match | Decoded anyway | `CorruptError` |
 | Invalid side information, or `part2_3_length` adding up to more bits than the main data holds | Frame dropped | `CorruptError` |
@@ -104,15 +101,9 @@ Decoding is lenient by default, so problems in the stream are skipped or conceal
 | Malformed APE or Lyrics3 tag | Skipped as junk | `CorruptError` |
 | Tags larger than 16 MiB in total | Skipped | `LimitError` |
 
-Where only strict mode returns an error, lenient mode records the problem in `Decoder.Report` and `Report.Clean` returns false. When lenient decoding ends normally and `Report.Clean` returns true, strict decoding of the same stream succeeds with identical output. Lenient mode returns `ErrNoAudio` when it has dropped, skipped or cut off data and decoded no frame.
+Problems that strict mode returns as errors are recorded in `Decoder.Report` in lenient mode, and `Report.Clean` then returns false. Lenient mode returns `ErrNoAudio` when it has dropped data and decoded no frame.
 
-Strict mode returns problems found while opening the stream from `NewDecoder` and the rest from `ReadPCM`. Opening reads the leading tags, the first frame header and the Xing/Info/VBRI header. gl3d skips metadata tags without reading their contents. The package documentation (in Chinese) describes the full error contract.
-
-## Verification status
-
-- Intensity stereo (MPEG-1 and LSF) is covered only by unit tests and constructed streams. Neither the test corpus nor the ISO 11172-4 compliance streams contain it.
-- LSF intensity positions and gains follow ISO 13818-3. Two cases that the standards leave open follow FFmpeg and mpg123. One is the position of the top scalefactor band when the band below it is not intensity coded. The other is a separate intensity bound for each short window in MPEG-1.
-- The scalefactor band widths for 16, 22.05 and 24 kHz, and the LSF scalefactor lengths and partitions, match ISO 13818-3.
+In strict mode, problems in the leading tags, the first frame header and the Xing/Info/VBRI header are returned by `NewDecoder`, the rest by `ReadPCM`.
 
 ## License
 
