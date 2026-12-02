@@ -7,7 +7,8 @@ import (
 )
 
 // streamBufSize 是输入缓冲上限,与同步搜索预算一致。正常解码路径只需容纳
-// 一个最大帧(≤1441 B)加确认下一帧同步位的 4 B。
+// 一个最大帧(表内码率不超过 1441 B,free format 不超过 4097 B)加确认下一帧同步位的
+// 4 B。
 const streamBufSize = 64 << 10
 
 // stream 在调用方的 io.Reader 上提供有界缓冲,正确处理该接口的边角行为:

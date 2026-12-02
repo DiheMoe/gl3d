@@ -57,9 +57,10 @@ for {
 | 从中途开始的流（例如未重编码直接切分的片段） | main data 起点早于流开头的 granule 解码为静音，保持时长不变 | 同宽松模式 |
 | 空输入、只有标签，或首帧前非标签数据不超过 64 KiB 且没有帧 | `ErrNoAudio` | `ErrNoAudio` |
 | 首帧前非标签数据超过 64 KiB 仍没有帧 | `LimitError` | `LimitError` |
-| Layer I、Layer II 或 free format | 作为首帧时返回 `UnsupportedError`，后续出现时跳过 | `UnsupportedError` |
+| free format（码率不在表内）的 Layer III | 正常解码。帧长取自相邻帧头的间距，所以至少要有两个帧 | 同宽松模式 |
+| Layer I 或 Layer II | 作为首帧时返回 `UnsupportedError`，后续出现时跳过 | `UnsupportedError` |
 | 非零 emphasis（包括保留值） | 照常解码，不做去加重，与 FFmpeg 相同。首帧的值记入 `Report.Emphasis` | `UnsupportedError` |
-| 流中途改变 MPEG 版本、采样率或声道数 | 跳过格式与首帧不同的帧 | `UnsupportedError` |
+| 流中途改变 MPEG 版本、采样率或声道数，或者 free format 与表内码率的帧混在一起 | 跳过格式与首帧不同的帧 | `UnsupportedError` |
 | 帧之间或音频之后的垃圾数据，包括损坏的帧头和 ICY 元数据块 | 跳过，在下一帧或标签处恢复解码 | `CorruptError` |
 | MP4、MPEG-TS、WAV 等容器格式 | 不解析。容器字节计入首帧前的数据或垃圾数据 | 同宽松模式 |
 | 帧之间的标签，包括拼接文件的 Xing/Info/VBRI 帧 | 跳过 | `CorruptError` |

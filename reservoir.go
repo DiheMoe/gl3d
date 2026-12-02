@@ -8,7 +8,8 @@ type reservoir struct {
 	win []byte // assemble 的输出视图,下一次 assemble 时被覆盖
 }
 
-// maxMainData 是单帧自带 main data 的上界,取最大帧长 1441 字节。
+// maxMainData 是表内码率下单帧自带 main data 的上界,取最大帧长 1441 字节。free format
+// 的帧可以更长,那时视图按需增长。
 const maxMainData = 1441
 
 func newReservoir(max int) *reservoir {

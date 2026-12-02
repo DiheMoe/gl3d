@@ -292,6 +292,7 @@ func FuzzStream(f *testing.F) {
 	f.Add(cat(tone, id3v2Tag(100), tone))
 	f.Add(cat(tone, tone))
 	f.Add(repeatFrames(mkHeader(3, 2, 1, 10, 0, 0, 0, 0, 0), 626, 3)) // Layer II
+	f.Add(repeatFrames(mkHeader(3, 1, 1, 0, 0, 0, 0, 0, 0), 500, 4))  // free format
 	f.Add(vbriStream(2, 2))
 	for _, seed := range resyncSeeds(f) {
 		f.Add(seed)

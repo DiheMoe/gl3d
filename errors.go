@@ -13,12 +13,13 @@ import (
 // 而一个帧也没有解出、没有交付任何采样时,宽松模式的 ReadPCM 返回它。
 var ErrNoAudio = errors.New("gl3d: no audio data")
 
-// UnsupportedError 表示已识别但不支持的格式或特性:Layer I/II、free format、
-// 非零 emphasis,或流中途改变 MPEG 版本、采样率、声道数。
-// 首帧是 Layer I/II 或 free format 时,两种模式都在 NewDecoder 返回。
+// UnsupportedError 表示已识别但不支持的格式或特性:Layer I/II、非零 emphasis,
+// 或流中途改变 MPEG 版本、采样率、声道数。free format 的流里出现表内码率的帧,
+// 或者反过来,也算中途改变格式。
+// 首帧是 Layer I/II 时,两种模式都在 NewDecoder 返回。
 // 其余情形只在严格模式出现,其中首帧的非零 emphasis 由 NewDecoder 返回,
 // 其余由 ReadPCM 返回。宽松模式对非零 emphasis 照常解码(不做去加重),
-// 跳过流中途出现的 Layer I/II、free format 与格式不同的帧,
+// 跳过流中途出现的 Layer I/II 与格式不同的帧,
 // 都记入 Report(Issue.Kind 为 IssueUnsupported)。
 type UnsupportedError struct {
 	Feature string

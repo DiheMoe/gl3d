@@ -20,6 +20,7 @@ type framer struct {
 	strict      bool
 	rep         Report      // 报告:分帧层与解码器记下的异常、标签与计数。帧数在 Decoder.Report 中补齐
 	header      frameHeader // 首帧确定格式,后续帧必须一致
+	freeBase    int         // free format 流里不含 padding 的帧长,0 表示流不是 free format
 	frames      int64       // 已交出的音频帧数,不含标签帧
 	pending     int         // 上一次交出的帧长。这一帧到下一次调用 next 时才丢弃,所以交出的帧在解码期间有效
 	tagBytes    int64       // 已跳过的标签字节数。严格模式下受 tagSkipBudget 约束,宽松模式超出只记入报告
@@ -57,7 +58,7 @@ func (f *framer) open(ctx context.Context) (streamInfo, error) {
 		return streamInfo{}, err
 	}
 	// syncSearch 返回时 buf 起始是通过帧头校验的候选
-	h, err := parseFrameHeader([4]byte(f.s.buf[:4]))
+	h, err := f.parseHeader([4]byte(f.s.buf[:4]))
 	if err != nil {
 		return streamInfo{}, err
 	}
@@ -213,8 +214,18 @@ func (f *framer) syncSearch(ctx context.Context) error {
 				return err
 			}
 		case *UnsupportedError:
-			// 范围外格式的同参数帧头在帧长处复现(free format 的帧长不定,在窗口内找
-			// 复现),说明输入是该格式的流而非伪同步,报告不支持。否则按垃圾数据继续搜索
+			if h.free {
+				// Layer III 的 free format:能从后面的帧头定出帧长就是首帧,否则按垃圾
+				// 数据继续搜索
+				ok, err := f.freeFormatConfirmed(ctx, h)
+				if err != nil || ok {
+					return err
+				}
+				break
+			}
+			// 范围外格式的同参数帧头在帧长处复现(Layer I/II 的 free format 帧长不定,
+			// 在窗口内找复现),说明输入是该格式的流而非伪同步,报告不支持。否则按垃圾
+			// 数据继续搜索
 			ok, err := f.outOfRangeConfirmed(ctx)
 			if err != nil {
 				return err
@@ -273,8 +284,73 @@ func (f *framer) unconfirmedFirst(err error, h frameHeader) (bool, error) {
 	return false, err
 }
 
+// maxFreeFrameSize 是接受的 free format 帧长上限。实用中这类帧不超过约 2.9 KB
+// (MPEG-1 在 32 kHz 下 640 kbps)。
+const maxFreeFrameSize = 4096
+
+// freeFormatConfirmed 报告 buf 起点处 free format 的候选首帧 h 是否确认,确认时记下流的
+// 帧长。free format 的帧头不给帧长,同一条流里各帧除 padding 外等长,所以帧长取自下一个
+// 同格式 free format 帧头的位置。按这个帧长算出的第三个帧头也在位才算确认。流在第三个
+// 帧头到齐之前结束,或者那里是可识别的标签,也算。
+func (f *framer) freeFormatConfirmed(ctx context.Context, h frameHeader) (bool, error) {
+	if err := f.s.fill(ctx, 2*maxFreeFrameSize+8+tagProbeSize); err != nil {
+		return false, err
+	}
+	b := f.s.buf
+	// 不带 padding 的帧也要放得下帧头、CRC 与 side information,所以从 minSize 加上
+	// 首帧的 padding 找起
+	for d := h.minSize() + h.padding; d <= maxFreeFrameSize && d+4 <= len(b); d++ {
+		if b[d] != 0xFF {
+			continue
+		}
+		base := d - h.padding
+		second, _ := parseFrameHeader([4]byte(b[d:]))
+		if !second.free || !sameFormat(h, second) || base+second.padding < second.minSize() {
+			continue
+		}
+		third := d + base + second.padding
+		if third+4 <= len(b) {
+			if tagAt(b[third:]) == 0 {
+				next, _ := parseFrameHeader([4]byte(b[third:]))
+				if !next.free || !sameFormat(h, next) || base+next.padding < next.minSize() {
+					continue
+				}
+			}
+		}
+		f.freeBase = base
+		return true, nil
+	}
+	return false, nil
+}
+
+// parseHeader 解析帧头。流是 free format 时,free format 的帧头按流的帧长补上帧长,
+// 不再算不支持。流的帧长放不下这个帧的帧头、CRC 与 side information 时,帧头是坏的:
+// 带 CRC 的帧与声道更多的帧需要的字节更多。其余与 parseFrameHeader 相同。
+func (f *framer) parseHeader(b [4]byte) (frameHeader, error) {
+	h, err := parseFrameHeader(b)
+	if h.free && f.freeBase > 0 {
+		h.frameSize = f.freeBase + h.padding
+		if h.frameSize < h.minSize() {
+			return h, &CorruptError{Frame: -1, Detail: "free format frame shorter than its side information"}
+		}
+		return h, nil
+	}
+	return h, err
+}
+
+// plausible 是 parseHeader 的廉价预检,报告 b 起点是否可能通过 parseHeader。
+func (f *framer) plausible(b []byte) bool {
+	if plausibleLayer3(b) {
+		return true
+	}
+	// free format 的帧头:Layer III,码率序号为 0,版本与采样率有效
+	return f.freeBase > 0 && len(b) >= 4 && b[0] == 0xFF && b[1]&0xE6 == 0xE2 &&
+		b[1]&0x18 != 0x08 && b[2]&0xF0 == 0 && b[2]&0x0C != 0x0C
+}
+
 // outOfRangeConfirmed 报告 buf 起点处范围外格式的帧头是否在帧长处以相同参数复现,
-// 或流恰在帧后结束。free format 的帧长不定,所以在 unsupportedConfirmWindow 内找复现。
+// 或流恰在帧后结束。Layer I/II 的 free format 帧长不定,所以在 unsupportedConfirmWindow
+// 内找复现。
 func (f *framer) outOfRangeConfirmed(ctx context.Context) (bool, error) {
 	size := layerFrameSize([4]byte(f.s.buf[:4]))
 	if size == 0 {
@@ -292,8 +368,7 @@ func (f *framer) outOfRangeConfirmed(ctx context.Context) (bool, error) {
 	return len(f.s.buf) == size, nil
 }
 
-// unsupportedConfirmWindow 是确认 free format 帧头复现的窗口。这类帧长不由帧头给出,
-// 实用中不超过约 2.9 KB。
+// unsupportedConfirmWindow 是确认 Layer I/II 的 free format 帧头复现的窗口。
 const unsupportedConfirmWindow = 4096
 
 // headerRecurs 报告 b[:4] 的帧头是否在 window 字节内以相同参数再次出现。
@@ -465,7 +540,7 @@ func (f *framer) skipOneTag(ctx context.Context, kind TagSet, run *tagRun) error
 func (f *framer) closeRun(ctx context.Context, run *tagRun) error {
 	// 源出错或取消时按已经到达的数据判断。错误留给 frame,frame 先交出完整的帧,与没有
 	// 标签时相同
-	if err := f.s.fill(ctx, resyncWindow); err != nil && len(f.s.buf) < 4 {
+	if err := f.s.fill(ctx, f.resyncWindow()); err != nil && len(f.s.buf) < 4 {
 		return err
 	}
 	var err error
@@ -493,7 +568,7 @@ func (f *framer) frame(ctx context.Context) (af audioFrame, ok bool, err error) 
 	if len(f.s.buf) < 4 {
 		return audioFrame{}, false, f.skipBroken(ctx, f.trailingBytesErr(f.s.buf, f.s.tell()), f.s.tell(), 0)
 	}
-	fh, err := parseFrameHeader([4]byte(f.s.buf[:4]))
+	fh, err := f.parseHeader([4]byte(f.s.buf[:4]))
 	if err != nil {
 		return audioFrame{}, false, f.skipBroken(ctx, wrapFrameErr(err, f.frames), f.s.tell(), 0)
 	}
@@ -648,9 +723,11 @@ func (f *framer) skipBroken(ctx context.Context, err error, at, consumed int64) 
 // 160 kbps @ 8 kHz,加 padding。
 const maxFrameSize = 1441
 
-// resyncWindow 是检查一个重新同步候选要看的字节数:最大帧长,加上确认帧后结构所需的
-// tagProbeSize。
-const resyncWindow = maxFrameSize + tagProbeSize
+// resyncWindow 返回检查一个重新同步候选要看的字节数:流里最大的帧长,加上确认帧后
+// 结构所需的 tagProbeSize。free format 的流按它自己的帧长算。
+func (f *framer) resyncWindow() int {
+	return max(maxFrameSize, f.freeBase+1) + tagProbeSize
+}
 
 // resyncSlack 是重新同步确认候选时,帧与下一帧的帧头之间允许夹着的垃圾字节数。帧之间
 // 被插入几个字节时,每一帧的帧长处都落在垃圾上,按帧长精确确认会把这一串完好的帧全部
@@ -659,8 +736,8 @@ const resyncWindow = maxFrameSize + tagProbeSize
 // 候选时也不用松弛,因为丢了字节的帧恰好结束在下一帧的起点,帧之间没有夹着垃圾。
 const resyncSlack = 32
 
-// 候选加松弛字节再加下一个帧头须落在 resyncWindow 之内
-const _ = uint(resyncWindow - maxFrameSize - resyncSlack - 4)
+// 候选加松弛字节再加下一个帧头须落在 resyncWindow() 之内
+const _ = uint(tagProbeSize - resyncSlack - 4)
 
 // mayStart 标出可能是帧或带标识的标签起点的字节:帧同步与 TAG、ID3、APETAGEX、
 // LYRICSBEGIN 的首字母。
@@ -674,7 +751,7 @@ func (f *framer) resync(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := f.s.fill(ctx, resyncWindow); err != nil {
+		if err := f.s.fill(ctx, f.resyncWindow()); err != nil {
 			return err
 		}
 		b := f.s.buf
@@ -700,12 +777,12 @@ func (f *framer) resync(ctx context.Context) error {
 
 // candidateAt 报告 b 起点是否是重新同步可以接受的帧:格式与流相同的帧头,且帧长处
 // 是同格式的帧头、可识别的标签或流结束。slack 大于零时,帧后至多 slack 字节内才出现
-// 同格式帧头也算。b 应含 resyncWindow 字节,流尾不足时为剩余的全部。
+// 同格式帧头也算。b 应含 resyncWindow() 字节,流尾不足时为剩余的全部。
 func (f *framer) candidateAt(b []byte, slack int) bool {
-	if !plausibleLayer3(b) {
+	if !f.plausible(b) {
 		return false
 	}
-	h, err := parseFrameHeader([4]byte(b))
+	h, err := f.parseHeader([4]byte(b))
 	if err != nil || !f.sameFormat(h) || len(b) < h.frameSize {
 		return false
 	}
@@ -726,17 +803,17 @@ func (f *framer) candidateAt(b []byte, slack int) bool {
 
 // headerAt 报告 b 起点是否是与流同格式的 Layer III 帧头。
 func (f *framer) headerAt(b []byte) bool {
-	if !plausibleLayer3(b) {
+	if !f.plausible(b) {
 		return false
 	}
-	h, err := parseFrameHeader([4]byte(b))
+	h, err := f.parseHeader([4]byte(b))
 	return err == nil && f.sameFormat(h)
 }
 
 // candidateWithin 在 buf 起点处长 size 字节的帧内部寻找重新同步的候选,返回其偏移。
 // 找不到,或源出错、取消而无从查看时返回 0。
 func (f *framer) candidateWithin(ctx context.Context, size int) int {
-	if err := f.s.fill(ctx, size+resyncWindow); err != nil {
+	if err := f.s.fill(ctx, size+f.resyncWindow()); err != nil {
 		return 0
 	}
 	b := f.s.buf
@@ -748,9 +825,12 @@ func (f *framer) candidateWithin(ctx context.Context, size int) int {
 	return 0
 }
 
-// sameFormat 报告 h 是否与首帧的版本、采样率、声道数相同。
-func (f *framer) sameFormat(h frameHeader) bool {
-	return h.version == f.header.version && h.sampleRate == f.header.sampleRate && h.channels() == f.header.channels()
+// sameFormat 报告 h 是否与流的格式相同。
+func (f *framer) sameFormat(h frameHeader) bool { return sameFormat(f.header, h) }
+
+// sameFormat 报告两个帧头的版本、采样率、声道数是否相同,是否同为 free format。
+func sameFormat(a, b frameHeader) bool {
+	return a.version == b.version && a.sampleRate == b.sampleRate && a.channels() == b.channels() && a.free == b.free
 }
 
 // errEmphasis 是 emphasis 非零的帧记入报告时用的错误。解码器不做去加重,所以这样的帧

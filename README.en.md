@@ -57,9 +57,10 @@ Decoding is lenient by default, so problems in the stream are skipped or conceal
 | Stream starting mid-way, as cuts made without re-encoding do | Granules whose main data begins before the start decode as silence, so the length is kept | Same |
 | Empty input, only tags, or up to 64 KiB of other data and no frame | `ErrNoAudio` | `ErrNoAudio` |
 | More than 64 KiB of non-tag data before the first frame | `LimitError` | `LimitError` |
-| Layer I, Layer II or free format | `UnsupportedError` when the first frame is one. Later frames skipped | `UnsupportedError` |
+| Free format Layer III (a bit rate outside the tables) | Decoded. The frame length is taken from the distance between frame headers, so at least two frames are needed | Same |
+| Layer I or Layer II | `UnsupportedError` when the first frame is one. Later frames skipped | `UnsupportedError` |
 | Non-zero emphasis, including the reserved value | Decoded without de-emphasis, as FFmpeg does. The first frame's value is in `Report.Emphasis` | `UnsupportedError` |
-| Change of MPEG version, sample rate or channel count mid-stream | Frames whose format differs from the first frame skipped | `UnsupportedError` |
+| Change of MPEG version, sample rate or channel count mid-stream, or free format frames mixed with table bit rate frames | Frames whose format differs from the first frame skipped | `UnsupportedError` |
 | Junk between frames or after the audio, including damaged frame headers and ICY metadata blocks | Skipped. Decoding resumes at the next frame or tag | `CorruptError` |
 | MP4, MPEG-TS, WAV and other containers | Not parsed. Container bytes count as data before the first frame or as junk | Same |
 | Tags between frames, including the Xing/Info/VBRI frames of concatenated files | Skipped | `CorruptError` |

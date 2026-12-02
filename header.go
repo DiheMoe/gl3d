@@ -43,11 +43,21 @@ type frameHeader struct {
 	srIdx           int // 版本内采样率序号(0–2),scalefactor band 表按它索引
 	padding         int
 	channelMode     channelMode
-	modeExt         int // 仅 joint stereo 有效:bit0 intensity stereo,bit1 MS stereo
-	emphasis        int // 0 为无。非零时解码器不做去加重
-	frameSize       int // 含帧头的整帧字节数
+	modeExt         int  // 仅 joint stereo 有效:bit0 intensity stereo,bit1 MS stereo
+	emphasis        int  // 0 为无。非零时解码器不做去加重
+	frameSize       int  // 含帧头的整帧字节数。free format 的帧头给不出帧长,由分帧层填入
+	free            bool // free format:码率不在表里,帧长由相邻帧头的间距确定
 	sideInfoSize    int
 	samplesPerFrame int // 每声道采样数:MPEG-1 为 1152,MPEG-2/2.5 为 576
+}
+
+// minSize 返回这个帧至少要有多少字节:帧头、CRC 与 side information。
+func (h *frameHeader) minSize() int {
+	n := 4 + h.sideInfoSize
+	if h.hasCRC {
+		n += 2
+	}
+	return n
 }
 
 func (h *frameHeader) channels() int {
@@ -57,7 +67,7 @@ func (h *frameHeader) channels() int {
 	return 2
 }
 
-// Layer III 码率表(kbps)。索引 0 为 free format(不支持),15 非法。
+// Layer III 码率表(kbps)。索引 0 为 free format,15 非法。
 var bitrateTableMPEG1 = [16]int{0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0}
 var bitrateTableLSF = [16]int{0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0}
 
@@ -156,8 +166,6 @@ func parseFrameHeader(b [4]byte) (frameHeader, error) {
 		return h, &UnsupportedError{Feature: "MPEG Layer II"}
 	case layerBits == 3:
 		return h, &UnsupportedError{Feature: "MPEG Layer I"}
-	case bitrateIdx == 0:
-		return h, &UnsupportedError{Feature: "free format bitrate"}
 	}
 	h.hasCRC = b[1]&1 == 0
 
@@ -195,6 +203,12 @@ func parseFrameHeader(b [4]byte) (frameHeader, error) {
 		if h.channels() == 1 {
 			h.sideInfoSize = 17
 		}
+	}
+	if bitrateIdx == 0 {
+		// 其余字段照常给出,帧长留空。分帧层知道流的帧长时用得上这些字段,其他调用方
+		// 按不支持处理
+		h.free, h.frameSize = true, 0
+		return h, &UnsupportedError{Feature: "free format bitrate"}
 	}
 	return h, nil
 }

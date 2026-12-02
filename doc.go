@@ -17,7 +17,7 @@
 //   - ErrNoAudio:输入为空、只有标签,或首帧前的非标签数据不超过 64 KiB
 //     便结束而没有帧。宽松模式下,数据在开头的标签或首帧的帧头中间结束时,
 //     也返回它。
-//   - UnsupportedError:首帧是 Layer I/II 或 free format。
+//   - UnsupportedError:首帧是 Layer I/II。
 //   - LimitError:首帧前的非标签数据超过 64 KiB 仍没有帧。
 //
 // 严格模式下 NewDecoder 还可能返回:

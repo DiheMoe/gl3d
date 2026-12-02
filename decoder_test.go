@@ -153,7 +153,6 @@ func TestNewDecoderUnsupportedStreams(t *testing.T) {
 		{"layer II", repeatFrames(layer2, 626, 10), "MPEG Layer II"},
 		{"layer II beyond sync budget", repeatFrames(layer2, 626, 120), "MPEG Layer II"},
 		{"layer I", repeatFrames(mkHeader(3, 3, 1, 8, 0, 0, 0, 0, 0), 276, 20), "MPEG Layer I"}, // 256k:帧长 276 B
-		{"free format", repeatFrames(mkHeader(3, 1, 1, 0, 0, 0, 0, 0, 0), 500, 20), "free format bitrate"},
 	}
 	// 首帧不支持时两种模式都在 NewDecoder 返回
 	for _, m := range bothModes {
