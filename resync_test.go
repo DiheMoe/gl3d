@@ -149,7 +149,7 @@ func TestCandidateSlackBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := newFramer(bytes.NewReader(nil), false)
+	f := newFramer(bytes.NewReader(nil), false, false)
 	f.header = hdr
 	for _, tc := range []struct {
 		junk         int
@@ -325,7 +325,7 @@ func TestLenientUnreadableTags(t *testing.T) {
 			// 原地打转的实现在这里耗到期限,以 context 错误结束
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			fr := newFramer(bytes.NewReader(cat(shine, tc.tail)), false)
+			fr := newFramer(bytes.NewReader(cat(shine, tc.tail)), false, false)
 			if _, err := fr.open(ctx); err != nil {
 				t.Fatal(err)
 			}

@@ -11,6 +11,8 @@
 // 输出逐字节相同。Clean 为假时,正常结束不代表码流完好。
 // Strict 选择严格模式,这些异常都以错误终止解码。
 //
+// FollowFormat 让解码器跟随流中途的格式变化,ReadPCM 在变化处返回一次 ErrFormatChanged。
+//
 // 两种模式下 NewDecoder 都可能返回:
 //
 //   - 源读取错误与取消,原样返回。源持续返回 (0, nil) 时是 io.ErrNoProgress。

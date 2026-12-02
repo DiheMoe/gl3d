@@ -175,6 +175,7 @@ func TestFreeFormatFrameTooShortForSideInfo(t *testing.T) {
 	short := cat(repeatFrames(padded, 36, 1), repeatFrames(plain, 35, 12))
 	for _, m := range bothModes {
 		decodeMode(t, bytes.NewReader(short), m.opts...)
+		followAll(t, short, m.opts...)
 	}
 
 	data := cat(repeatFrames(plain, 36, 5), repeatFrames(withCRC, 36, 1), repeatFrames(plain, 36, 5))
@@ -188,5 +189,12 @@ func TestFreeFormatFrameTooShortForSideInfo(t *testing.T) {
 	}
 	if r := d.Report(); r.AudioFrames != 10 || len(pcm) != 10*1152*2 || r.Clean() {
 		t.Fatalf("lenient: %d values, report %+v, want the 10 valid frames and an issue", len(pcm), r)
+	}
+
+	// 跟随格式变化时,换到 side information 更长的格式而帧长放不下,同样不能 panic
+	mono := mkHeader(3, 1, 1, 0, 0, 0, 3, 0, 0)
+	change := cat(repeatFrames(mono, 30, 6), repeatFrames(plain, 30, 6))
+	for _, m := range bothModes {
+		followAll(t, change, m.opts...)
 	}
 }

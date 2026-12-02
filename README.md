@@ -36,6 +36,20 @@ for {
 
 `NewDecoder` 从任意 `io.Reader` 顺序读取，不做 seek。`ReadPCM` 写入满刻度为 1.0 的交错 `float64` 样本，返回写入的采样帧数。样本不做限幅，可能超出 ±1。缓冲中已交付的采样帧之后的部分可能被改写。`SampleRate` 和 `Channels` 报告流本身的采样率与声道数，因为 gl3d 不做重采样，也不做声道混音。
 
+### 跟随格式变化
+
+```go
+d, err := gl3d.NewDecoder(ctx, r, gl3d.FollowFormat())
+...
+n, err := d.ReadPCM(ctx, buf)
+if errors.Is(err, gl3d.ErrFormatChanged) {
+	// 此前的采样已经全部交付，d.SampleRate() 与 d.Channels() 现在是新格式
+	continue
+}
+```
+
+传入 `gl3d.FollowFormat()` 后，解码器跟随流中途 MPEG 版本、采样率或声道数的变化。`ReadPCM` 在每处变化返回一次 `ErrFormatChanged`，它不终止解码。格式不同的帧要由紧跟它的下一帧确认，单独一个格式不同的帧仍按下表处理。free format 的流里，新格式的帧长要与原来相同。
+
 ## 输入与解码模式
 
 默认是宽松模式，流中的异常会跳过或容错后继续解码。传入 `gl3d.Strict()` 可切换为严格模式，这些异常会作为错误返回。下表列出两种模式对各类输入的处理方式。
@@ -60,7 +74,7 @@ for {
 | free format（码率不在表内）的 Layer III | 正常解码。帧长取自相邻帧头的间距，所以至少要有两个帧 | 同宽松模式 |
 | Layer I 或 Layer II | 作为首帧时返回 `UnsupportedError`，后续出现时跳过 | `UnsupportedError` |
 | 非零 emphasis（包括保留值） | 照常解码，不做去加重，与 FFmpeg 相同。首帧的值记入 `Report.Emphasis` | `UnsupportedError` |
-| 流中途改变 MPEG 版本、采样率或声道数，或者 free format 与表内码率的帧混在一起 | 跳过格式与首帧不同的帧 | `UnsupportedError` |
+| 流中途改变 MPEG 版本、采样率或声道数，或者 free format 与表内码率的帧混在一起 | 跳过格式与首帧不同的帧。传入 `FollowFormat` 时跟随前三种变化 | `UnsupportedError`。传入 `FollowFormat` 时跟随前三种变化 |
 | 帧之间或音频之后的垃圾数据，包括损坏的帧头和 ICY 元数据块 | 跳过，在下一帧或标签处恢复解码 | `CorruptError` |
 | MP4、MPEG-TS、WAV 等容器格式 | 不解析。容器字节计入首帧前的数据或垃圾数据 | 同宽松模式 |
 | 帧之间的标签，包括拼接文件的 Xing/Info/VBRI 帧 | 跳过 | `CorruptError` |

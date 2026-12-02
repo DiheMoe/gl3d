@@ -9,7 +9,7 @@ import (
 // 顺序使用,不是并发安全的。多个实例之间不共享可变状态,可以并发解码。
 type Decoder struct {
 	fr     *framer
-	header frameHeader // 首帧的格式
+	header frameHeader // 流当前的格式。首帧确定,跟随格式变化时更新
 
 	xing *xingInfo
 	vbri *vbriInfo
@@ -37,8 +37,13 @@ type Decoder struct {
 	badPadding                 bool // 填充超出头裁之后的长度,所以不做尾裁,流结束时报告
 	trimming                   bool
 
+	// held 是分帧层已经交出、还没有解码的帧:格式变了,要先让调用方知道。hasHeld 为真
+	// 时有效,它的数据在下一次调用分帧层之前不变
+	held    audioFrame
+	hasHeld bool
+
 	framesDecoded int64 // 已解码音频帧数,不含标签帧
-	dropped       int64 // 解码时丢弃的帧:side info 非法,或所需位数超出 main data
+	dropped       int64 // 解码时丢弃的帧占的采样帧数。丢弃的原因是 side info 非法,或所需位数超出 main data
 	pcmTotal      int64 // 已产出 PCM 采样帧数,含被裁剪部分
 	delivered     int64
 	finished      bool
@@ -65,17 +70,13 @@ func NewDecoder(ctx context.Context, r io.Reader, opts ...Option) (*Decoder, err
 			o(&cfg)
 		}
 	}
-	fr := newFramer(r, cfg.strict)
+	fr := newFramer(r, cfg.strict, cfg.follow)
 	info, err := fr.open(ctx)
 	if err != nil {
 		return nil, err
 	}
 	d := &Decoder{fr: fr, header: info.header, xing: info.xing, vbri: info.vbri, lame: info.lame}
-	maxRsv := 511
-	if d.header.version.lsf() {
-		maxRsv = 255
-	}
-	d.rsv = newReservoir(maxRsv)
+	d.rsv = newReservoir(reservoirSize(d.header.version))
 	if d.lame != nil {
 		d.trimming = true
 		d.headTrim = int64(d.lame.encDelay + decoderDelay)
@@ -91,6 +92,14 @@ func NewDecoder(ctx context.Context, r io.Reader, opts ...Option) (*Decoder, err
 		}
 	}
 	return d, nil
+}
+
+// reservoirSize 返回 bit reservoir 的字节上限,由 main_data_begin 的位宽决定。
+func reservoirSize(v mpegVersion) int {
+	if v.lsf() {
+		return 255
+	}
+	return 511
 }
 
 // declaredFrames 返回 Xing 或 VBRI 声明的音频帧数。没有声明或声明为 0(未知)时返回 -1。

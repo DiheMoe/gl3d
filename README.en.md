@@ -36,6 +36,21 @@ for {
 
 `NewDecoder` reads from any `io.Reader` and never seeks. `ReadPCM` writes interleaved `float64` samples at full scale 1.0 and returns the number of sample frames it wrote. Samples are not clipped and may exceed ±1. The part of the buffer after the delivered sample frames may be overwritten. `SampleRate` and `Channels` report the stream's own sample rate and channel count, because gl3d does not resample or remix.
 
+### Following format changes
+
+```go
+d, err := gl3d.NewDecoder(ctx, r, gl3d.FollowFormat())
+...
+n, err := d.ReadPCM(ctx, buf)
+if errors.Is(err, gl3d.ErrFormatChanged) {
+	// everything before the change has been delivered,
+	// d.SampleRate() and d.Channels() now report the new format
+	continue
+}
+```
+
+With `gl3d.FollowFormat()` the decoder follows a change of MPEG version, sample rate or channel count in the middle of the stream. `ReadPCM` returns `ErrFormatChanged` once at each change, and it does not end decoding. A frame of a different format must be confirmed by the frame after it. A lone frame of a different format is handled as in the table below. In a free format stream the frames of the new format must have the same length as before.
+
 ## Input and decoding modes
 
 Decoding is lenient by default, so problems in the stream are skipped or concealed. With `gl3d.Strict()` they are errors instead. The table lists what each mode does with each kind of input.
@@ -60,7 +75,7 @@ Decoding is lenient by default, so problems in the stream are skipped or conceal
 | Free format Layer III (a bit rate outside the tables) | Decoded. The frame length is taken from the distance between frame headers, so at least two frames are needed | Same |
 | Layer I or Layer II | `UnsupportedError` when the first frame is one. Later frames skipped | `UnsupportedError` |
 | Non-zero emphasis, including the reserved value | Decoded without de-emphasis, as FFmpeg does. The first frame's value is in `Report.Emphasis` | `UnsupportedError` |
-| Change of MPEG version, sample rate or channel count mid-stream, or free format frames mixed with table bit rate frames | Frames whose format differs from the first frame skipped | `UnsupportedError` |
+| Change of MPEG version, sample rate or channel count mid-stream, or free format frames mixed with table bit rate frames | Frames whose format differs from the first frame skipped. With `FollowFormat` the first three kinds of change are followed | `UnsupportedError`. With `FollowFormat` the first three kinds of change are followed |
 | Junk between frames or after the audio, including damaged frame headers and ICY metadata blocks | Skipped. Decoding resumes at the next frame or tag | `CorruptError` |
 | MP4, MPEG-TS, WAV and other containers | Not parsed. Container bytes count as data before the first frame or as junk | Same |
 | Tags between frames, including the Xing/Info/VBRI frames of concatenated files | Skipped | `CorruptError` |

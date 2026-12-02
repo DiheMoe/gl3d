@@ -18,8 +18,9 @@ const (
 type framer struct {
 	s           *stream
 	strict      bool
+	follow      bool        // 跟随流中途的格式变化(FollowFormat)
 	rep         Report      // 报告:分帧层与解码器记下的异常、标签与计数。帧数在 Decoder.Report 中补齐
-	header      frameHeader // 首帧确定格式,后续帧必须一致
+	header      frameHeader // 流的格式。首帧确定,follow 为真时随格式变化更新
 	freeBase    int         // free format 流里不含 padding 的帧长,0 表示流不是 free format
 	frames      int64       // 已交出的音频帧数,不含标签帧
 	pending     int         // 上一次交出的帧长。这一帧到下一次调用 next 时才丢弃,所以交出的帧在解码期间有效
@@ -33,6 +34,7 @@ type audioFrame struct {
 	data        []byte // 整帧,引用内部缓冲,在下一次调用 next 前有效
 	header      frameHeader
 	gap         bool // 与上一帧之间跳过了标签帧、垃圾或丢弃了帧,所以此前的 main data 不能回指
+	changed     bool // 这一帧的版本、采样率或声道数与上一帧不同(只在跟随格式变化时出现)
 	unconfirmed bool // 源出错时未经确认交出的首帧。这一帧解码失败时报告源错误
 }
 
@@ -47,7 +49,9 @@ type streamInfo struct {
 	lame   *lameTag
 }
 
-func newFramer(r io.Reader, strict bool) *framer { return &framer{s: newStream(r), strict: strict} }
+func newFramer(r io.Reader, strict, follow bool) *framer {
+	return &framer{s: newStream(r), strict: strict, follow: follow}
+}
 
 // open 跳过开头的标签,定位首个音频帧并确定格式。首帧是标签帧时解析后整帧跳过。
 func (f *framer) open(ctx context.Context) (streamInfo, error) {
@@ -577,8 +581,10 @@ func (f *framer) frame(ctx context.Context) (af audioFrame, ok bool, err error) 
 			return audioFrame{}, false, err
 		}
 	}
-	// 版本、采样率、声道数中途改变属范围外格式。码率、padding 与 emphasis 可逐帧变化
-	if !f.sameFormat(fh) {
+	// 版本、采样率、声道数中途改变属范围外格式。码率、padding 与 emphasis 可逐帧变化。
+	// 跟随格式变化时,这样的帧先当作候选,下面由它的下一帧确认
+	changed := !f.sameFormat(fh)
+	if changed && (!f.follow || fh.free != f.header.free) {
 		return audioFrame{}, false, f.skipBroken(ctx, &UnsupportedError{Feature: "mid-stream format change"}, f.s.tell(), 0)
 	}
 	// 预取下一帧帧头用于同步确认。源出错或取消时若本帧已完整,先交出本帧,
@@ -599,17 +605,50 @@ func (f *framer) frame(ctx context.Context) (af audioFrame, ok bool, err error) 
 		f.gap = true
 		return audioFrame{}, false, nil
 	}
+	if changed {
+		ok, err := f.changeConfirmed(ctx, fh)
+		if err != nil {
+			return audioFrame{}, false, err
+		}
+		if !ok {
+			return audioFrame{}, false, f.skipBroken(ctx, &UnsupportedError{Feature: "mid-stream format change"}, f.s.tell(), 0)
+		}
+	}
 	if lookErr == nil {
 		dropped, err := f.confirmEnd(ctx, fh)
 		if err != nil || dropped {
 			return audioFrame{}, false, err
 		}
 	}
-	af = audioFrame{data: f.s.buf[:fh.frameSize], header: fh, gap: f.gap, unconfirmed: f.unconfirmed}
+	if changed {
+		f.header = fh
+	}
+	af = audioFrame{data: f.s.buf[:fh.frameSize], header: fh, gap: f.gap, unconfirmed: f.unconfirmed, changed: changed}
 	f.gap, f.unconfirmed = false, false
 	f.pending = fh.frameSize
 	f.frames++
 	return af, true, nil
+}
+
+// changeConfirmed 报告 buf 起点处格式与流不同的帧 fh 是否得到确认:紧跟的下一帧格式与它
+// 相同,或者它后面是流的结尾或可识别的标签。单独一个格式不同的帧头更可能是损坏。源出错
+// 或取消而看不到帧后时返回这个错误,因为这时说不出它有没有得到确认。
+func (f *framer) changeConfirmed(ctx context.Context, fh frameHeader) (bool, error) {
+	if err := f.s.fill(ctx, fh.frameSize+tagProbeSize); err != nil {
+		return false, err
+	}
+	next := f.s.buf[fh.frameSize:]
+	if len(next) == 0 {
+		return true, nil
+	}
+	if tagAt(next) != 0 {
+		return true, nil
+	}
+	if len(next) < 4 {
+		return false, nil
+	}
+	h, err := f.parseHeader([4]byte(next))
+	return err == nil && sameFormat(fh, h), nil
 }
 
 // confirmEnd 确认 buf 起点长 fh.frameSize 的帧之后是流结束、下一帧帧头(含已识别的

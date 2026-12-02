@@ -17,13 +17,25 @@ const decoderDelay = 529
 // decodeFrame 取分帧层交出的下一个音频帧并解码。音频正常结束时调用 finish 做流
 // 结束时的校验。
 func (d *Decoder) decodeFrame(ctx context.Context) error {
-	af, err := d.fr.next(ctx)
-	if err == errEndOfAudio {
-		return d.finish()
+	af := d.held
+	if !d.hasHeld {
+		var err error
+		af, err = d.fr.next(ctx)
+		if err == errEndOfAudio {
+			return d.finish()
+		}
+		if err != nil {
+			return err
+		}
+		if af.changed {
+			// 格式变了。先换到新格式并告诉调用方,这一帧留到下一次再解码
+			d.adopt(af.header)
+			af.changed = false
+			d.held, d.hasHeld = af, true
+			return ErrFormatChanged
+		}
 	}
-	if err != nil {
-		return err
-	}
+	d.hasHeld = false
 	if af.gap {
 		d.rsv.reset()
 	}
@@ -35,6 +47,17 @@ func (d *Decoder) decodeFrame(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// adopt 把解码器换到格式 h。版本或采样率变了说明后面是另一条流,此前的 main data 与
+// 滤波器状态都与它无关,全部复位。只有声道数变化时状态延续,与参考解码器相同。
+func (d *Decoder) adopt(h frameHeader) {
+	if h.version != d.header.version || h.sampleRate != d.header.sampleRate {
+		d.rsv = newReservoir(reservoirSize(h.version))
+		d.chState = [2]channelState{}
+		d.synthSt = [2]synthState{}
+	}
+	d.header = h
 }
 
 // decodeAudio 解码一个完整音频帧,PCM 追加到内部队列,d.direct 不为 nil 时改为写入
@@ -87,7 +110,7 @@ func (d *Decoder) decodeAudio(frame []byte, fh frameHeader, conceal bool) error 
 		}
 		d.note(err)
 		rep.DroppedFrames++
-		d.dropped++
+		d.dropped += int64(fh.samplesPerFrame)
 		// 分帧层交出这一帧时已经计数。这一帧没有解出,分帧层此后记的异常仍按已解码的帧编号
 		d.fr.frames--
 		d.rsv.advance(mainData)
@@ -178,7 +201,7 @@ func (d *Decoder) commit(out []float64, nch int) {
 	pos := d.pcmTotal
 	// 尾裁区间按帧在流中的位置给出,换算到解码序号要减去解码时丢弃的帧。换算后不低于
 	// 头裁区间,先删尾裁区间就不改变头裁区间内的下标
-	shift := d.dropped * int64(d.header.samplesPerFrame)
+	shift := d.dropped
 	keep := cutFrames(out, pos, max(d.tailFrom-shift, d.headTrim), max(d.tailTo-shift, d.headTrim), nch)
 	keep = cutFrames(keep, pos, 0, d.headTrim, nch)
 	if d.direct != nil {
@@ -254,7 +277,8 @@ func (d *Decoder) tolerate(err error) error {
 // ReadPCM 向 buf 写入交错 float64 样本,返回交付的采样帧数。零长度 buf
 // 不推进解码。len(buf) 不足一个采样帧返回 ErrSmallBuffer。正常非空请求
 // 不会无限返回 (0, nil)。流结束返回 io.EOF,此前已交付的样本有效。
-// buf 中交付的采样帧之后的部分可能被改写。
+// buf 中交付的采样帧之后的部分可能被改写。传了 FollowFormat 时,格式变化处返回一次
+// ErrFormatChanged,它不终止解码。
 func (d *Decoder) ReadPCM(ctx context.Context, buf []float64) (int, error) {
 	if len(buf) == 0 {
 		return 0, nil
@@ -278,13 +302,16 @@ func (d *Decoder) ReadPCM(ctx context.Context, buf []float64) (int, error) {
 			}
 			return 0, io.EOF
 		}
-		// 队列已空。buf 容得下一整帧时直接解码到 buf,省去经过队列的一次拷贝。每帧的
-		// 采样数由版本决定,整条流不变
+		// 队列已空。buf 容得下一整帧时直接解码到 buf,省去经过队列的一次拷贝。下一帧的
+		// 格式与 d.header 相同,格式变化的帧不会直接解码,先要告诉调用方
 		if n := d.header.samplesPerFrame * nch; len(buf) >= n {
 			d.direct = buf[:n]
 		}
 		err := d.decodeFrame(ctx)
 		d.direct = nil
+		if err == ErrFormatChanged {
+			return 0, err
+		}
 		// 解码出错时,已缓冲样本照常交付,错误排空后返回
 		if err != nil {
 			d.termErr = err

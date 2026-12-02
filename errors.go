@@ -13,6 +13,11 @@ import (
 // 而一个帧也没有解出、没有交付任何采样时,宽松模式的 ReadPCM 返回它。
 var ErrNoAudio = errors.New("gl3d: no audio data")
 
+// ErrFormatChanged 表示下一帧的采样率或声道数与此前不同。只在传了 FollowFormat 时由
+// ReadPCM 返回,每处变化返回一次。它不终止解码:此前的采样已经全部交付,SampleRate 与
+// Channels 已是新格式,接着调用 ReadPCM 就得到新格式的采样。
+var ErrFormatChanged = errors.New("gl3d: stream format changed")
+
 // UnsupportedError 表示已识别但不支持的格式或特性:Layer I/II、非零 emphasis,
 // 或流中途改变 MPEG 版本、采样率、声道数。free format 的流里出现表内码率的帧,
 // 或者反过来,也算中途改变格式。
@@ -20,7 +25,8 @@ var ErrNoAudio = errors.New("gl3d: no audio data")
 // 其余情形只在严格模式出现,其中首帧的非零 emphasis 由 NewDecoder 返回,
 // 其余由 ReadPCM 返回。宽松模式对非零 emphasis 照常解码(不做去加重),
 // 跳过流中途出现的 Layer I/II 与格式不同的帧,
-// 都记入 Report(Issue.Kind 为 IssueUnsupported)。
+// 都记入 Report(Issue.Kind 为 IssueUnsupported)。传了 FollowFormat 时,得到确认的
+// 格式变化不算不支持。
 type UnsupportedError struct {
 	Feature string
 }

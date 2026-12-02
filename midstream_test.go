@@ -133,7 +133,7 @@ func TestMidstreamTagFrame(t *testing.T) {
 // checkGapOnlyAt 以宽松模式的分帧层读完 data,断言共 n 个音频帧、只有第 k 帧带断档标记。
 func checkGapOnlyAt(t *testing.T, data []byte, n, k int) {
 	t.Helper()
-	fr := newFramer(bytes.NewReader(data), false)
+	fr := newFramer(bytes.NewReader(data), false, false)
 	if _, err := fr.open(context.Background()); err != nil {
 		t.Fatal(err)
 	}
