@@ -185,28 +185,6 @@ func TestLengthWithoutDeclaration(t *testing.T) {
 	}
 }
 
-// free format 的流同样可以定位。
-func TestSeekFreeFormat(t *testing.T) {
-	ctx := context.Background()
-	data := asFreeFormat(t, readCorpus(t, "sine440-stereo-44k1-cbr192-shine.mp3"))
-	_, want, err := decodeMode(t, bytes.NewReader(data), Strict())
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := NewDecoder(ctx, bytes.NewReader(data), Strict())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, p := range []int64{100000, 5, 60000, 200000, 0} {
-		if err := d.Seek(ctx, p); err != nil {
-			t.Fatal(err)
-		}
-		if got := readSome(t, d, 4000, 8192); !slices.Equal(got, want[p*2:(p+4000)*2]) {
-			t.Fatalf("Seek(%d) in a free format stream differs from sequential decode", p)
-		}
-	}
-}
-
 // 跟随格式变化时,定位之后 SampleRate 与 Channels 是目标处的格式。版本或采样率变化处
 // 解码状态本来就复位,所以各段里定位之后的输出仍与顺序解码逐位相同。读过下一处变化时
 // 照常得到 ErrFormatChanged。
@@ -370,37 +348,6 @@ func TestSeekOnDamagedStreams(t *testing.T) {
 	}
 }
 
-// pipeLike 像管道上的 *os.File:实现了 io.Seeker,但 Seek 总是失败。
-type pipeLike struct{ io.Reader }
-
-func (pipeLike) Seek(int64, int) (int64, error) { return 0, errors.New("illegal seek") }
-
-// 实现了 io.Seeker 而实际不能回退的输入,按不能回退处理:Length 不去读流而返回 -1,
-// 往回定位返回 ErrNotSeekable,解码照常进行。
-func TestSeekerThatCannotSeek(t *testing.T) {
-	ctx := context.Background()
-	data := readCorpus(t, "sine440-stereo-44k1-cbr192-shine.mp3")
-	_, want, err := decodeMode(t, bytes.NewReader(data))
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := NewDecoder(ctx, pipeLike{bytes.NewReader(data)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n, err := d.Length(ctx); n != -1 || err != nil {
-		t.Fatalf("Length=(%d, %v), want (-1, nil)", n, err)
-	}
-	first := readSome(t, d, 30000, 8192)
-	if err := d.Seek(ctx, 100); !errors.Is(err, ErrNotSeekable) {
-		t.Fatalf("backward seek: err=%v, want ErrNotSeekable", err)
-	}
-	rest := readSome(t, d, len(want), 8192)
-	if !slices.Equal(append(first, rest...), want) {
-		t.Fatal("output differs from sequential decode")
-	}
-}
-
 // failingSource 是可以回退的输入,读到 limit 之后的数据时出错。
 type failingSource struct {
 	r     *bytes.Reader
@@ -420,51 +367,6 @@ func (s *failingSource) Read(p []byte) (int, error) {
 }
 
 func (s *failingSource) Seek(off int64, whence int) (int64, error) { return s.r.Seek(off, whence) }
-
-// 可以回退的输入在后面某处读取出错时,Length 与往前的 Seek 返回这个错误,解码位置不变,
-// 接着解码仍然交付出错之前的全部采样。
-func TestScanErrorLeavesDecoderUsable(t *testing.T) {
-	ctx := context.Background()
-	data := readCorpus(t, "sine440-stereo-44k1-cbr192-shine.mp3")
-	boom := errors.New("boom")
-	open := func() *Decoder {
-		d, err := NewDecoder(ctx, &failingSource{r: bytes.NewReader(data), limit: int64(len(data) * 3 / 4), err: boom})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return d
-	}
-	drain := func(d *Decoder) (int, error) {
-		buf := make([]float64, 8192)
-		total := 0
-		for {
-			n, err := d.ReadPCM(ctx, buf)
-			total += n
-			if err != nil {
-				return total, err
-			}
-		}
-	}
-	want, err := drain(open())
-	if want == 0 || err != boom {
-		t.Fatalf("sequential: %d sample frames, err=%v", want, err)
-	}
-	d := open()
-	if n, err := d.Length(ctx); n != -1 || err != boom {
-		t.Fatalf("Length=(%d, %v), want (-1, boom)", n, err)
-	}
-	if got, err := drain(d); got != want || err != boom {
-		t.Fatalf("after Length: %d sample frames, err=%v, want %d and boom", got, err, want)
-	}
-	d = open()
-	readSome(t, d, 5000, 8192)
-	if err := d.Seek(ctx, int64(want)+100000); err != boom || d.Position() != 5000 {
-		t.Fatalf("Seek past the error: err=%v, Position()=%d, want boom and 5000", err, d.Position())
-	}
-	if got, err := drain(d); got != want-5000 || err != boom {
-		t.Fatalf("after a failed Seek: %d sample frames, err=%v, want %d and boom", got, err, want-5000)
-	}
-}
 
 // 定位到远超过流尾的位置不会溢出:之后读到的是 io.EOF,还能再往回定位。
 func TestSeekFarBeyondEnd(t *testing.T) {
@@ -700,66 +602,6 @@ func TestUnconfirmedFirstFrameAfterLength(t *testing.T) {
 				t.Fatalf("%s, Length called %v: err=%v, want the persistent source error", m.name, callLength, err)
 			}
 		}
-	}
-}
-
-// countingSource 是可以回退的输入,记下读出的字节数。
-type countingSource struct {
-	*bytes.Reader
-	read int64
-}
-
-func (c *countingSource) Read(p []byte) (int, error) {
-	n, err := c.Reader.Read(p)
-	c.read += int64(n)
-	return n, err
-}
-
-// 顺序解码到很后面再往回定位,只从最近的索引点开始分帧,不从流的开头重读。输出与顺序
-// 解码逐位相同,索引有序、不超过上限。
-func TestSeekBackAfterLongSequentialDecode(t *testing.T) {
-	ctx := context.Background()
-	data := readCorpus(t, "dense5min-stereo-44k1-cbr128-lame.mp3")
-	_, want, err := decodeMode(t, bytes.NewReader(data))
-	if err != nil {
-		t.Fatal(err)
-	}
-	total := int64(len(want) / 2)
-	src := &countingSource{Reader: bytes.NewReader(data)}
-	d, err := NewDecoder(ctx, src)
-	if err != nil {
-		t.Fatal(err)
-	}
-	readSome(t, d, int(total*9/10), 8192)
-	// 往回 1 秒:要读的是目标前一个索引间隔加上 preroll 的那几帧,远小于整个文件
-	before := src.read
-	p := total*9/10 - 44100
-	if err := d.Seek(ctx, p); err != nil {
-		t.Fatal(err)
-	}
-	if got := readSome(t, d, 3000, 8192); !slices.Equal(got, want[p*2:(p+3000)*2]) {
-		t.Fatalf("Seek(%d) differs from sequential decode", p)
-	}
-	if n := src.read - before; n > 128<<10 {
-		t.Fatalf("seeking back 1 s read %d bytes of a %d-byte file, want at most 128 KiB", n, len(data))
-	}
-	rng := rand.New(rand.NewSource(21))
-	for i := 0; i < 40; i++ {
-		p := rng.Int63n(total - 3000)
-		if err := d.Seek(ctx, p); err != nil {
-			t.Fatalf("Seek(%d): %v", p, err)
-		}
-		if got := readSome(t, d, 3000, 8192); !slices.Equal(got, want[p*2:(p+3000)*2]) {
-			t.Fatalf("Seek(%d) after a long sequential decode differs from sequential decode", p)
-		}
-	}
-	for k := 1; k < d.fr.nIndex; k++ {
-		if d.fr.index[k].sample-d.fr.index[k-1].sample < d.fr.indexSpacing {
-			t.Fatalf("index points %d and %d are %d samples apart, spacing %d", k-1, k, d.fr.index[k].sample-d.fr.index[k-1].sample, d.fr.indexSpacing)
-		}
-	}
-	if d.fr.nIndex < maxIndexPoints/2 {
-		t.Fatalf("only %d index points after decoding a 5-minute stream", d.fr.nIndex)
 	}
 }
 

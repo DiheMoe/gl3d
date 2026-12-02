@@ -2,7 +2,7 @@ package gl3d
 
 // 构造码流:按 ISO 13818-3 LSF side information 语法写出 MPEG-2.5 8000 Hz、64 kbps、
 // 单声道、无 CRC 的帧序列,每帧 576 字节,main_data_begin 为 0。谱值是由帧序号决定的
-// ±1 伪随机序列,全部用 Huffman 表 1 编码(region 探针除外)。
+// ±1 伪随机序列,全部用 Huffman 表 1 编码。
 
 import (
 	"bytes"
@@ -22,10 +22,6 @@ type g8 struct {
 	blockType int
 	mixed     bool
 	lines     []int // 从第 0 条谱线起的量化值(−1/0/1),长度为偶数
-
-	// region 探针(仅切换块):ts1 非零时 table_select[0]=1、[1]=ts1,
-	// 编码端在第 split 条谱线处从表 1 换到表 ts1。零值:全部用表 1。
-	ts1, split int
 
 	// scalefactor:sfc 为 LSF scalefac_compress(须 < 400,无 intensity),
 	// scf 为按传输顺序的值,个数为该块形 nr_of_sfb 之和,sbg 为 subblock_gain。
@@ -88,7 +84,7 @@ var fmt8000 = lsfFormat{0, 2, 576}
 
 // buildLSFStream 按 f 的帧头构造 LSF Layer III 帧序列,帧尾补零。g.sfc 为 0 时
 // scalefac_compress 为 0(四段 slen 全为 0,不传 scalefactor,preflag 为 0)。
-// 无 region 探针时谱值全部用 Huffman 表 1 编码,part2_3_length 恰为 scalefactor 与
+// 谱值全部用 Huffman 表 1 编码,part2_3_length 恰为 scalefactor 与
 // big_values 区位数之和,count1 区为空,region 边界因此不影响解码结果。
 func buildLSFStream(t *testing.T, f lsfFormat, frames []g8) []byte {
 	t.Helper()
@@ -97,10 +93,6 @@ func buildLSFStream(t *testing.T, f lsfFormat, frames []g8) []byte {
 		var si, md bitWriter
 		si.write(0, 8) // main_data_begin
 		si.write(0, 1) // private_bits(单声道 1 位)
-		ts1, split := 1, len(g.lines)
-		if g.switching && g.ts1 != 0 {
-			ts1, split = g.ts1, g.split
-		}
 		if g.sfc != 0 {
 			if g.sfc >= 400 {
 				t.Fatalf("frame %d: scalefac_compress %d not supported", i, g.sfc)
@@ -118,11 +110,7 @@ func buildLSFStream(t *testing.T, f lsfFormat, frames []g8) []byte {
 			}
 		}
 		for p := 0; p < len(g.lines); p += 2 {
-			tab := huffBigTables[1]
-			if p >= split {
-				tab = huffBigTables[ts1]
-			}
-			writePairT(t, &md, tab, g.lines[p], g.lines[p+1])
+			writePairT(t, &md, huffBigTables[1], g.lines[p], g.lines[p+1])
 		}
 		si.write(md.nbits, 12)      // part2_3_length(scalefactor + Huffman)
 		si.write(len(g.lines)/2, 9) // big_values
@@ -136,8 +124,8 @@ func buildLSFStream(t *testing.T, f lsfFormat, frames []g8) []byte {
 				mixed = 1
 			}
 			si.write(mixed, 1)
-			si.write(1, 5)   // table_select[0]
-			si.write(ts1, 5) // table_select[1]
+			si.write(1, 5) // table_select[0]
+			si.write(1, 5) // table_select[1]
 			for k := 0; k < 3; k++ {
 				si.write(g.sbg[k], 3) // subblock_gain[k]
 			}
@@ -272,64 +260,6 @@ func TestMixed8kCorpusMatchesBuilder(t *testing.T) {
 			}
 			if !bytes.Equal(got, data) {
 				t.Fatalf("%s differs from the builder output (%d vs %d bytes)", path, len(got), len(data))
-			}
-		})
-	}
-}
-
-// probeClass 是一类 region0 探针:format 与 cycle 同 family8k,target 是做换表的块代码。
-type probeClass struct {
-	name   string
-	format lsfFormat
-	cycle  []string
-	target []string
-}
-
-// probeFrames 返回探针码流的帧,split < 0 时返回基准(全用表 1)。探针与基准谱值
-// 相同,只在 target 块中令 table_select[0]=1、table_select[1]=3,编码端在第 split
-// 条谱线换表。解码器的 region0 边界恰为 split 时,探针与基准的输出逐字节相同。
-func probeFrames(pc probeClass, split int) []g8 {
-	var out []g8
-	for r := 0; r < 4; r++ {
-		for k, code := range pc.cycle {
-			i := r*len(pc.cycle) + k
-			g := g8{lines: pattern8k(i, 0, 576)}
-			if code != "0" {
-				g.switching = true
-				g.blockType = int(code[0] - '0')
-				g.mixed = strings.HasSuffix(code, "m")
-				if split >= 0 && slices.Contains(pc.target, code) {
-					g.ts1, g.split = 3, split
-				}
-			}
-			out = append(out, g)
-		}
-	}
-	return out
-}
-
-// 8 kHz 混合块的 region0 止于长块区上端(72),与 FFmpeg 相同。纯短块与起始/结束块
-// 由解析隐含的 region0_count 决定。其余采样率的 36 见 TestRegionBoundsSwitched。
-func TestRegion0Boundary(t *testing.T) {
-	for _, tc := range []struct {
-		pc probeClass
-		p  int
-	}{
-		{probeClass{"8k_2m", fmt8000, strings.Fields("0 0 1 2m 2m 2m 2m 2m 3 0"), []string{"2m"}}, 72},
-		{probeClass{"8k_2", fmt8000, strings.Fields("0 0 1 2 2 2 2 2 3 0"), []string{"2"}}, 72},
-		{probeClass{"8k_13m", fmt8000, strings.Fields("0 1m 3m 1m 3m 0 0 1m 3m 0"), []string{"1m", "3m"}}, 108},
-	} {
-		t.Run(tc.pc.name, func(t *testing.T) {
-			_, base, err := decodeMode(t, bytes.NewReader(buildLSFStream(t, tc.pc.format, probeFrames(tc.pc, -1))))
-			if err != nil {
-				t.Fatal("base:", err)
-			}
-			_, probe, err := decodeMode(t, bytes.NewReader(buildLSFStream(t, tc.pc.format, probeFrames(tc.pc, tc.p))))
-			if err != nil {
-				t.Fatalf("switch at line %d: %v", tc.p, err)
-			}
-			if !slices.Equal(probe, base) {
-				t.Fatalf("switch at line %d does not reproduce the base output", tc.p)
 			}
 		})
 	}

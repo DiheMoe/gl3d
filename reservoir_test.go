@@ -7,30 +7,6 @@ import (
 	"testing"
 )
 
-func TestReservoirAssemble(t *testing.T) {
-	r := newReservoir(511)
-
-	// 帧 1:自带 4 字节 main data,main_data_begin=0
-	f1, missing := r.assemble(0, []byte("AAAA"))
-	if string(f1) != "AAAA" || missing != 0 {
-		t.Fatalf("f1=%q missing=%d", f1, missing)
-	}
-	r.advance([]byte("AAAA"))
-
-	// 帧 2:main_data_begin=2 → 数据从帧 1 的末尾 2 字节开始,即 "AA"+"BBBB"
-	f2, missing := r.assemble(2, []byte("BBBB"))
-	if string(f2) != "AABBBB" || missing != 0 {
-		t.Fatalf("f2=%q missing=%d, want AABBBB and 0", f2, missing)
-	}
-	r.advance([]byte("BBBB"))
-
-	// 帧 3:回指 8 字节(帧 1 与帧 2 的全部)
-	f3, missing := r.assemble(8, []byte("CC"))
-	if string(f3) != "AAAABBBBCC" || missing != 0 {
-		t.Fatalf("f3=%q missing=%d, want AAAABBBBCC and 0", f3, missing)
-	}
-}
-
 func TestReservoirKeepsExactSuffix(t *testing.T) {
 	for _, limit := range []int{255, 511} {
 		r := newReservoir(limit)

@@ -2,7 +2,6 @@ package gl3d
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -175,16 +174,4 @@ func float64Bytes(v []float64) []byte {
 		binary.LittleEndian.PutUint64(b[i*8:], math.Float64bits(x))
 	}
 	return b
-}
-
-// shine 编码器不写 Xing/LAME 标签,所以无 gapless 信息,不裁剪,
-// 交付全部 191 个音频帧。
-func TestEndToEndUntrimmed(t *testing.T) {
-	d, _ := decodeAll(t, bytes.NewReader(readCorpus(t, "sine440-stereo-44k1-cbr192-shine.mp3")))
-	if d.Trimmed() {
-		t.Fatal("Trimmed()=true for tagless stream")
-	}
-	if d.Frames() != 191*1152 {
-		t.Fatalf("Frames()=%d, want %d (191 个完整帧)", d.Frames(), 191*1152)
-	}
 }

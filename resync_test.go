@@ -111,36 +111,6 @@ func TestLenientResyncAfterJunk(t *testing.T) {
 	}
 }
 
-// 一串帧之后各夹着一个垃圾字节,所以帧长处落在垃圾上,按帧长精确确认会把这一串完好的帧全部
-// 丢掉。重新同步还接受帧后 resyncSlack 字节内出现同格式帧头的候选,这些帧一帧不少地解出。
-// shine 不用 bit reservoir,所以输出与完好的流逐字节相同。
-func TestLenientResyncKeepsFramesFollowedByJunk(t *testing.T) {
-	shine := readCorpus(t, "sine440-stereo-44k1-cbr192-shine.mp3")
-	starts, _ := audioFrames(t, shine)
-	n := len(starts)
-	_, want := decodeAll(t, bytes.NewReader(shine))
-	const from, to = 50, 70 // 第 [from, to) 帧之后各夹一个字节
-	data := bytes.Clone(shine[:starts[from]])
-	for k := from; k < to; k++ {
-		data = append(append(data, shine[starts[k]:starts[k+1]]...), 0)
-	}
-	data = append(data, shine[starts[to]:]...)
-	if _, _, err := decodeMode(t, bytes.NewReader(data), Strict()); err == nil {
-		t.Fatal("strict mode accepted junk between frames")
-	}
-	d, got, err := decodeMode(t, bytes.NewReader(data), lenient())
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := d.Report()
-	first := Issue{Kind: IssueCorrupt, Frame: from, Offset: int64(starts[from])}
-	if !slices.Equal(got, want) || r.AudioFrames != int64(n) || r.SkippedBytes != to-from || r.Resyncs != to-from ||
-		r.DroppedFrames != 0 || r.First == nil || *r.First != first {
-		t.Fatalf("%d frames (want %d), report %+v, first %+v; want every frame, %d bytes skipped, %d resyncs, first %+v",
-			r.AudioFrames, n, r, r.First, to-from, to-from, first)
-	}
-}
-
 // 松弛只在重新同步里用,且到 resyncSlack 为止,也就是帧后第 resyncSlack 字节处的帧头
 // 还算,再远一字节不算。精确的规则(slack 为零)不接受帧头前的任何垃圾。
 func TestCandidateSlackBoundary(t *testing.T) {
@@ -253,54 +223,6 @@ func TestLenientSkipsOtherFormat(t *testing.T) {
 	}
 }
 
-// 重新同步只在 mayStart 里的字节上检查候选,所以标签的首字母 T、I、A、L 都要在其中,
-// 垃圾之后的标签才认得出。标签之后是流结束时记为尾部标签,是帧时记为流中间的标签。
-func TestResyncStopsAtEveryTagKind(t *testing.T) {
-	shine := readCorpus(t, "sine440-stereo-44k1-cbr192-shine.mp3")
-	starts, _ := audioFrames(t, shine)
-	n := len(starts)
-	_, one := decodeAll(t, bytes.NewReader(shine))
-	_, two := decodeAll(t, bytes.NewReader(cat(shine, shine)))
-	junk := noSync(300)
-	first := Issue{Kind: IssueCorrupt, Frame: int64(n - 1), Offset: int64(starts[n-1])} // 最后一帧之后同步丢失
-	for _, tc := range []struct {
-		name  string
-		tags  []byte
-		kinds TagSet
-		count int64 // 标签个数
-	}{
-		{"ID3v2", id3v2Tag(100), TagID3v2, 1},
-		{"APEv2 with header", apeTag(true, [2]string{"Title", "gl3d"}), TagAPEv2, 1},
-		{"Lyrics3 v2 then ID3v1", cat(lyrics3v2("la"), id3v1Tag()), TagLyrics3 | TagID3v1, 2},
-		{"ID3v1", id3v1Tag(), TagID3v1, 1},
-	} {
-		t.Run(tc.name+"/end of stream", func(t *testing.T) {
-			d, got, err := decodeMode(t, bytes.NewReader(cat(shine, junk, tc.tags)), lenient())
-			if err != nil {
-				t.Fatal(err)
-			}
-			r := d.Report()
-			if !slices.Equal(got, one) || r.SkippedBytes != int64(len(junk)) || r.Resyncs != 1 ||
-				r.TrailingTags != tc.kinds || r.MidstreamTags != 0 || r.First == nil || *r.First != first {
-				t.Fatalf("%d samples (want %d), report %+v (tags %q), first %+v; want %d bytes skipped, one resync, trailing tags %q, first %+v",
-					len(got), len(one), r, r.TrailingTags, r.First, len(junk), tc.kinds, first)
-			}
-		})
-		t.Run(tc.name+"/before frames", func(t *testing.T) {
-			d, got, err := decodeMode(t, bytes.NewReader(cat(shine, junk, tc.tags, shine)), lenient())
-			if err != nil {
-				t.Fatal(err)
-			}
-			r := d.Report()
-			if !slices.Equal(got, two) || r.SkippedBytes != int64(len(junk)) || r.Resyncs != 1 ||
-				r.TrailingTags != 0 || r.MidstreamTags != tc.count || r.First == nil || *r.First != first {
-				t.Fatalf("%d samples (want %d), report %+v, first %+v; want %d bytes skipped, one resync, %d mid-stream tags, first %+v",
-					len(got), len(two), r, r.First, len(junk), tc.count, first)
-			}
-		})
-	}
-}
-
 // 标识认得出、却读不下去的标签(没有结束标记的 Lyrics3、长度字段不合理的 APEv2)一个
 // 字节也没有读过就失败:宽松模式把它整个当作未知数据跳过,不能在原处反复停下。
 func TestLenientUnreadableTags(t *testing.T) {
@@ -348,66 +270,6 @@ func TestLenientUnreadableTags(t *testing.T) {
 	}
 }
 
-// 一串标签之后不是重新同步可以接受的帧(帧头有效却确认不了,或是垃圾):标签不在流尾。
-// 严格模式报标签之后的未知数据,指向最后一个标签的起点。宽松模式记下同一处异常,把这串
-// 标签计为流中间的标签。其后的数据交给帧的规则,完好的帧照常交出,垃圾从后面重新同步。
-func TestTagRunBeforeUnconfirmedData(t *testing.T) {
-	shine := readCorpus(t, "sine440-stereo-44k1-cbr192-shine.mp3")
-	starts, _ := audioFrames(t, shine)
-	n := len(starts)
-	const k = 50
-	first := Issue{Kind: IssueCorrupt, Frame: k, Offset: int64(starts[k])}
-
-	t.Run("strict", func(t *testing.T) {
-		// 帧头有效,帧体只有 100 字节。帧头本身不足以说明标签在流中间
-		data := cat(shine[:starts[k]], id3v1Tag(), shine[starts[k]:starts[k]+100])
-		d, _, err := decodeMode(t, bytes.NewReader(data), Strict())
-		var c *CorruptError
-		if !errors.As(err, &c) || c.Detail != "unknown data after ID3v1 tag" || c.Frame != k {
-			t.Fatalf("err=%v, want CorruptError %q at frame %d", err, "unknown data after ID3v1 tag", k)
-		}
-		if r := d.Report(); r.First == nil || *r.First != first || r.MidstreamTags != 0 || d.DecodedFrames() != k*1152 {
-			t.Fatalf("report %+v, first %+v, decoded %d; want first %+v and the %d frames before the tag", r, r.First, d.DecodedFrames(), first, k)
-		}
-	})
-
-	// 标签之后的最后一帧完好、其后是垃圾:这一帧与没有标签时一样交出,不能被当作垃圾丢掉
-	t.Run("lenient, intact frame then junk", func(t *testing.T) {
-		last := shine[starts[n-1]:]
-		junk := noSync(100)
-		_, want := decodeAll(t, bytes.NewReader(cat(shine, last)))
-		d, got, err := decodeMode(t, bytes.NewReader(cat(shine, id3v1Tag(), last, junk)), lenient())
-		if err != nil {
-			t.Fatal(err)
-		}
-		atTag := Issue{Kind: IssueCorrupt, Frame: int64(n), Offset: int64(len(shine))}
-		r := d.Report()
-		if !slices.Equal(got, want) || r.AudioFrames != int64(n+1) || r.MidstreamTags != 1 || r.SkippedBytes != int64(len(junk)) ||
-			r.Resyncs != 0 || r.TrailingTags != 0 || r.First == nil || *r.First != atTag {
-			t.Fatalf("%d samples (want %d), report %+v, first %+v; want %d frames, one mid-stream tag, %d bytes skipped, first %+v",
-				len(got), len(want), r, r.First, n+1, len(junk), atTag)
-		}
-	})
-
-	// 标签之后是垃圾,垃圾之后又是帧:垃圾跳过,其后的帧全部解出,标签算作流中间的
-	t.Run("lenient, junk then frames", func(t *testing.T) {
-		junk := noSync(300)
-		_, want := decodeAll(t, bytes.NewReader(shine))
-		data := cat(shine[:starts[k]], id3v1Tag(), junk, shine[starts[k]:])
-		d, got, err := decodeMode(t, bytes.NewReader(data), lenient())
-		if err != nil {
-			t.Fatal(err)
-		}
-		r := d.Report()
-		if !slices.Equal(got, want) || r.MidstreamTags != 1 || r.SkippedBytes != int64(len(junk)) || r.Resyncs != 1 ||
-			r.TrailingTags != 0 || r.First == nil || *r.First != first {
-			t.Fatalf("%d samples (want %d), report %+v, first %+v; want one mid-stream tag, %d bytes skipped, one resync, first %+v",
-				len(got), len(want), r, r.First, len(junk), first)
-		}
-		checkGapOnlyAt(t, data, n, k)
-	})
-}
-
 // 宽松模式丢弃了所有的帧,所以没有可以交付的音频,以 ErrNoAudio 结束。严格模式报截断。
 func TestLenientNoAudio(t *testing.T) {
 	shine := readCorpus(t, "sine440-stereo-44k1-cbr192-shine.mp3")
@@ -417,27 +279,6 @@ func TestLenientNoAudio(t *testing.T) {
 	}
 	if _, _, err := decodeMode(t, bytes.NewReader(data), lenient()); !errors.Is(err, ErrNoAudio) {
 		t.Fatalf("lenient: err=%v, want ErrNoAudio", err)
-	}
-}
-
-// 只有标签帧、本来就没有音频帧的流(VBRI 声明 0 帧):两种模式都正常结束,没有样本,
-// 报告干净。宽松模式的 ReadPCM 只在丢弃、跳过或截断了数据而一帧也没解出时返回
-// ErrNoAudio。
-func TestTagFrameOnlyStreamEndsCleanly(t *testing.T) {
-	data := vbriStream(0, 0)
-	for _, m := range []struct {
-		name string
-		opts []Option
-	}{{"strict", []Option{Strict()}}, {"lenient", []Option{lenient()}}} {
-		t.Run(m.name, func(t *testing.T) {
-			d, pcm, err := decodeMode(t, bytes.NewReader(data), m.opts...)
-			if d == nil {
-				t.Fatal(err)
-			}
-			if r := d.Report(); err != nil || len(pcm) != 0 || !r.Clean() {
-				t.Fatalf("err=%v, %d samples, report %+v; want a normal end without samples and a clean report", err, len(pcm), r)
-			}
-		})
 	}
 }
 

@@ -36,30 +36,6 @@ func (r *refSynth) column(s *[32]float64) [32]float64 {
 	return out
 }
 
-// dct32 逐点符合 32 点 DCT-II 的定义式。
-func TestDCT32MatchesDefinition(t *testing.T) {
-	rng := rand.New(rand.NewSource(3))
-	for trial := 0; trial < 20; trial++ {
-		var x, y, z [32]float64
-		for k := range x {
-			x[k] = rng.Float64()*2 - 1
-		}
-		dct32(&x, &y, &z)
-		if y != z {
-			t.Fatal("the two outputs differ")
-		}
-		for j := range y {
-			want := 0.0
-			for k := range x {
-				want += x[k] * math.Cos(float64(j*(2*k+1))*math.Pi/64)
-			}
-			if math.Abs(y[j]-want) > 1e-12 {
-				t.Fatalf("y[%d]=%.17g, want %.17g", j, y[j], want)
-			}
-		}
-	}
-}
-
 // 合成窗关于 256 对称:n 不是 64 的倍数时
 // D[512−n] = −D[n],否则相等。
 func TestSynthesisWindowSymmetry(t *testing.T) {

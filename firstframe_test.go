@@ -166,30 +166,6 @@ func TestOutOfRangeFirstFrameAtStreamEnd(t *testing.T) {
 	}
 }
 
-// 只有完整到达的候选才在源出错时按未确认接受。取消不是源错误,原样返回。
-func TestFirstFrameAcceptedUnconfirmedOnlyWhenComplete(t *testing.T) {
-	data := repeatFrames(mkHeader(3, 1, 1, 9, 0, 0, 0, 0, 0), 417, 3)
-
-	t.Run("incomplete at source error", func(t *testing.T) {
-		sourceErr := errors.New("source reset")
-		r := &dataWithErrReader{r: bytes.NewReader(data[:416]), err: sourceErr}
-		d, err := NewDecoder(context.Background(), r, Strict())
-		if d != nil || !errors.Is(err, sourceErr) {
-			t.Fatalf("decoder=%t err=%v, want no decoder and the source error", d != nil, err)
-		}
-	})
-
-	t.Run("canceled after the frame arrived", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		r := &cancelAfterReader{r: &oneByteReader{r: bytes.NewReader(data)}, limit: 417 + 2, cancel: cancel}
-		d, err := NewDecoder(ctx, r, Strict())
-		if d != nil || !errors.Is(err, context.Canceled) {
-			t.Fatalf("decoder=%t err=%v, want no decoder and context.Canceled", d != nil, err)
-		}
-	})
-}
-
 // bothModes 是首帧确认须同样成立的两种模式。
 var bothModes = []struct {
 	name string

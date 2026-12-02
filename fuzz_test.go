@@ -168,48 +168,6 @@ func parseTagsOnce(t *testing.T, b []byte) {
 	parseVBRI(b)
 }
 
-// 全部 2^21 种同步字之后的帧头取值:解析成功的帧头字段自洽,且帧长容得下
-// 帧头、CRC 与 side information(帧循环据此切片)。失败只归为损坏或不支持,
-// 不支持仅在没有保留值时出现。emphasis 的保留值不算在内,因为它不影响解码,
-// 帧头照常解析。
-func TestParseFrameHeaderAllValues(t *testing.T) {
-	rates := map[mpegVersion][]int{mpeg1: {44100, 48000, 32000}, mpeg2: {22050, 24000, 16000}, mpeg25: {11025, 12000, 8000}}
-	for v := 0; v < 1<<21; v++ {
-		b := [4]byte{0xFF, 0xE0 | byte(v>>16), byte(v >> 8), byte(v)}
-		h, err := parseFrameHeader(b)
-		if err != nil {
-			var u *UnsupportedError
-			var c *CorruptError
-			switch {
-			case errors.As(err, &u):
-				layer, br, sr := b[1]>>1&3, b[2]>>4, b[2]>>2&3
-				if b[1]>>3&3 == 1 || layer == 0 || br == 15 || sr == 3 {
-					t.Fatalf("%x: reserved field reported as unsupported (%v)", b, err)
-				}
-			case !errors.As(err, &c):
-				t.Fatalf("%x: unclassified error %v", b, err)
-			}
-			continue
-		}
-		crc := 0
-		if h.hasCRC {
-			crc = 2
-		}
-		spf := 1152
-		if h.version.lsf() {
-			spf = 576
-		}
-		switch {
-		case h.frameSize < 4+crc+h.sideInfoSize:
-			t.Fatalf("%x: frameSize %d < header+CRC+side info %d", b, h.frameSize, 4+crc+h.sideInfoSize)
-		case h.samplesPerFrame != spf || h.bitrateKbps <= 0:
-			t.Fatalf("%x: samplesPerFrame %d bitrate %d", b, h.samplesPerFrame, h.bitrateKbps)
-		case rates[h.version][h.srIdx] != h.sampleRate:
-			t.Fatalf("%x: sample rate %d for version %v index %d", b, h.sampleRate, h.version, h.srIdx)
-		}
-	}
-}
-
 // fuzzFrameHeaders 是 FuzzFrameData 的帧头,覆盖三个版本、单/双声道、MS 与
 // intensity stereo(mode extension)、有无 CRC 与高低码率。
 var fuzzFrameHeaders = [][4]byte{

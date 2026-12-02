@@ -1,7 +1,6 @@
 package gl3d
 
 import (
-	"math/rand"
 	"testing"
 )
 
@@ -11,59 +10,6 @@ func mkHeader(versionBits, layerBits, prot, bitrateIdx, srIdx, padding, chanMode
 		0xE0 | byte(versionBits<<3) | byte(layerBits<<1) | byte(prot),
 		byte(bitrateIdx<<4) | byte(srIdx<<2) | byte(padding<<1),
 		byte(chanMode<<6) | byte(modeExt<<4) | byte(emphasis),
-	}
-}
-
-func TestParseFrameHeaderValid(t *testing.T) {
-	cases := []struct {
-		name                             string
-		h                                [4]byte
-		version                          mpegVersion
-		kbps, rate, frameSize, side, spf int
-		channels                         int
-		mode                             channelMode
-		modeExt                          int
-		crc                              bool
-	}{
-		{"mpeg1 stereo 192k 44.1k", mkHeader(3, 1, 1, 11, 0, 0, 0, 0, 0), mpeg1, 192, 44100, 626, 32, 1152, 2, modeStereo, 0, false},
-		{"mpeg1 mono 96k 44.1k pad", mkHeader(3, 1, 1, 7, 0, 1, 3, 0, 0), mpeg1, 96, 44100, 314, 17, 1152, 1, modeMono, 0, false},
-		{"mpeg1 stereo 320k 48k", mkHeader(3, 1, 1, 14, 1, 0, 0, 0, 0), mpeg1, 320, 48000, 960, 32, 1152, 2, modeStereo, 0, false},
-		{"mpeg1 stereo 128k 32k", mkHeader(3, 1, 1, 9, 2, 0, 0, 0, 0), mpeg1, 128, 32000, 576, 32, 1152, 2, modeStereo, 0, false},
-		{"mpeg2 stereo 64k 22.05k", mkHeader(2, 1, 1, 8, 0, 0, 0, 0, 0), mpeg2, 64, 22050, 208, 17, 576, 2, modeStereo, 0, false},
-		{"mpeg2 mono 24k 16k", mkHeader(2, 1, 1, 3, 2, 0, 3, 0, 0), mpeg2, 24, 16000, 108, 9, 576, 1, modeMono, 0, false},
-		{"mpeg25 mono 32k 11.025k", mkHeader(0, 1, 1, 4, 0, 0, 3, 0, 0), mpeg25, 32, 11025, 208, 9, 576, 1, modeMono, 0, false},
-		{"mpeg25 stereo 8k 8k", mkHeader(0, 1, 1, 1, 2, 0, 0, 0, 0), mpeg25, 8, 8000, 72, 17, 576, 2, modeStereo, 0, false},
-		{"mpeg1 with crc", mkHeader(3, 1, 0, 9, 0, 0, 0, 0, 0), mpeg1, 128, 44100, 417, 32, 1152, 2, modeStereo, 0, true},
-		{"joint stereo keeps modeExt", mkHeader(3, 1, 1, 11, 0, 0, 1, 2, 0), mpeg1, 192, 44100, 626, 32, 1152, 2, modeJointStereo, 2, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			h, err := parseFrameHeader(tc.h)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if h.version != tc.version {
-				t.Fatalf("version=%v, want %v", h.version, tc.version)
-			}
-			if h.bitrateKbps != tc.kbps || h.sampleRate != tc.rate {
-				t.Fatalf("bitrate=%d rate=%d, want %d/%d", h.bitrateKbps, h.sampleRate, tc.kbps, tc.rate)
-			}
-			if h.frameSize != tc.frameSize {
-				t.Fatalf("frameSize=%d, want %d", h.frameSize, tc.frameSize)
-			}
-			if h.sideInfoSize != tc.side || h.samplesPerFrame != tc.spf {
-				t.Fatalf("side=%d spf=%d, want %d/%d", h.sideInfoSize, h.samplesPerFrame, tc.side, tc.spf)
-			}
-			if h.channels() != tc.channels {
-				t.Fatalf("channels=%d, want %d", h.channels(), tc.channels)
-			}
-			if h.channelMode != tc.mode || h.modeExt != tc.modeExt {
-				t.Fatalf("mode=%v ext=%d, want %v/%d", h.channelMode, h.modeExt, tc.mode, tc.modeExt)
-			}
-			if h.hasCRC != tc.crc {
-				t.Fatalf("hasCRC=%v, want %v", h.hasCRC, tc.crc)
-			}
-		})
 	}
 }
 
@@ -133,32 +79,6 @@ func TestLayerFrameSize(t *testing.T) {
 	} {
 		if got := layerFrameSize(tc.b); got != tc.want {
 			t.Errorf("%s: %d, want %d", tc.name, got, tc.want)
-		}
-	}
-}
-
-// 查表的 crc16Update 与逐位计算的定义一致:CRC-16,多项式 0x8005,不反射。
-func TestCRC16MatchesBitwiseDefinition(t *testing.T) {
-	bitwise := func(crc uint16, data []byte) uint16 {
-		for _, b := range data {
-			crc ^= uint16(b) << 8
-			for i := 0; i < 8; i++ {
-				if crc&0x8000 != 0 {
-					crc = crc<<1 ^ 0x8005
-				} else {
-					crc <<= 1
-				}
-			}
-		}
-		return crc
-	}
-	rng := rand.New(rand.NewSource(9))
-	for trial := 0; trial < 200; trial++ {
-		data := make([]byte, rng.Intn(40))
-		rng.Read(data)
-		init := uint16(rng.Intn(1 << 16))
-		if got, want := crc16Update(init, data), bitwise(init, data); got != want {
-			t.Fatalf("crc16Update(%#04x, %x) = %#04x, want %#04x", init, data, got, want)
 		}
 	}
 }

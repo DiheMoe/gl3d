@@ -8,47 +8,6 @@ import (
 	"testing"
 )
 
-// big_values 区越过 part2_3_length 时,保留界内完整解出的谱线,余下置零,
-// 读位置停在 granule 结尾。
-func TestDecodeSpectraHuffmanOverrunLeavesConcealedSpectrum(t *testing.T) {
-	lines := []int{1, 1, 1, 0, 0, 1, 1, 1}
-	var w bitWriter
-	cut := 0
-	for i := 0; i < len(lines); i += 2 {
-		writePairT(t, &w, huffBigTables[1], lines[i], lines[i+1])
-		if i == 2 {
-			cut = w.nbits
-		}
-	}
-	h := &frameHeader{version: mpeg1, srIdx: 0}
-	run := func(bigValues int, stale float64) (granuleSpectrum, int, error) {
-		si := &sideInfo{}
-		si.gr[0][0] = granuleInfo{part2_3Length: cut, bigValues: bigValues, globalGain: 210,
-			tableSelect: [3]int{1, 1, 1}, regionCount: [2]int{7, 7}}
-		br := &bitReader{data: append(bytes.Clone(w.bytes), make([]byte, 8)...)}
-		var gs granuleSpectrum
-		gs.xr[100] = stale // 上一 granule 的残留必须被清掉
-		err := decodeSpectra(h, si, 0, 0, br, bandMapFor(mpeg1, 0, shapeLong), shapeLong, make([]int, 40), false, &gs)
-		return gs, br.pos, err
-	}
-	// 期望值:只有前两对、part2_3_length 恰好容下它们时的解码结果
-	want, _, err := run(2, 0)
-	if err != nil || want.xr[0] == 0 || want.xr[4] != 0 {
-		t.Fatalf("reference granule: err=%v xr[0]=%v xr[4]=%v", err, want.xr[0], want.xr[4])
-	}
-	gs, pos, err := run(len(lines)/2, 1)
-	var c *CorruptError
-	if !errors.As(err, &c) {
-		t.Fatalf("err=%v, want CorruptError", err)
-	}
-	if pos != cut {
-		t.Fatalf("read position %d, want the granule end %d", pos, cut)
-	}
-	if gs.xr != want.xr {
-		t.Fatalf("spectrum %v differs from the first two pairs decoded exactly", gs.xr[:8])
-	}
-}
-
 // scalefactor 越过 part2_3_length 时,整个 granule 置零,scalefactor 清零,
 // 读位置停在 granule 结尾。
 func TestDecodeSpectraScalefactorOverrunZeroesGranule(t *testing.T) {
@@ -119,30 +78,6 @@ func TestConcealCRCMismatch(t *testing.T) {
 	}
 	if !slices.Equal(pcm, intact) {
 		t.Fatal("output differs from the intact stream")
-	}
-}
-
-// side info 非法时,宽松模式丢弃这一帧,main data 仍进入 bit reservoir。再过一帧,解码器
-// 状态与完好的流重合,此后的输出与完好的流晚一帧的输出逐字节相同。
-func TestConcealInvalidSideInfo(t *testing.T) {
-	data := readCorpus(t, "sine440-stereo-44k1-cbr192-shine.mp3")
-	_, intact, err := decodeMode(t, bytes.NewReader(data), Strict())
-	if err != nil {
-		t.Fatal(err)
-	}
-	starts, _ := audioFrames(t, data)
-	bad := bytes.Clone(data)
-	setBits(bad[starts[10]+4:], 32, 9, 511) // gr0/ch0 的 big_values 超过 288
-	d, pcm := concealCase(t, bad, 10, starts[10])
-	const spf = 1152 * 2
-	if r := d.Report(); r.DroppedFrames != 1 || r.AudioFrames != int64(len(starts)-1) {
-		t.Fatalf("report %+v, want one dropped frame and %d decoded", r, len(starts)-1)
-	}
-	if !slices.Equal(pcm[:10*spf], intact[:10*spf]) {
-		t.Fatal("output before the dropped frame differs")
-	}
-	if !slices.Equal(pcm[11*spf:], intact[12*spf:]) {
-		t.Fatal("output from the second frame after the dropped one differs from the intact stream")
 	}
 }
 

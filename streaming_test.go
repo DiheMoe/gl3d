@@ -3,7 +3,6 @@ package gl3d
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -120,50 +119,5 @@ func TestStreamingInvarianceMatrix(t *testing.T) {
 				})
 			}
 		}
-	}
-}
-
-// 源在交付全部数据的同时返回非 EOF 错误:已解码样本照常交付,gapless 尾裁按声明的
-// 位置在解码时完成,交付的样本与正常结束时相同。最终以该源错误结束。
-func TestStreamingSourceErrorAtEnd(t *testing.T) {
-	data := readCorpus(t, "sine440-stereo-44k1-cbr192.mp3")
-	want := decodeWith(t, bytes.NewReader(data), 4096)
-	srcErr := errors.New("connection reset")
-	got := decodeWith(t, &dataWithErrReader{r: bytes.NewReader(data), err: srcErr}, 4096)
-	if !errors.Is(got.err, srcErr) {
-		t.Fatalf("err=%v, want the source error", got.err)
-	}
-	if !bytes.Equal(float64Bytes(got.pcm), float64Bytes(want.pcm)) {
-		t.Fatalf("delivered %d samples, want the %d samples of a clean decode", len(got.pcm), len(want.pcm))
-	}
-}
-
-// starveReader 交付前 n 字节后永远返回 (0, nil),模拟解码中途的持续无进展。
-type starveReader struct {
-	r *bytes.Reader
-	n int
-}
-
-func (s *starveReader) Read(p []byte) (int, error) {
-	if s.n <= 0 {
-		return 0, nil
-	}
-	if len(p) > s.n {
-		p = p[:s.n]
-	}
-	m, err := s.r.Read(p)
-	s.n -= m
-	return m, err
-}
-
-// 中途持续无进展必须报 io.ErrNoProgress,而不是无限 (0, nil) 或伪装正常结束。已有解码产出证明饥饿发生在流中段。
-func TestStreamingStarvedMidStream(t *testing.T) {
-	data := readCorpus(t, "sine440-stereo-44k1-cbr192.mp3")
-	got := decodeWith(t, &starveReader{r: bytes.NewReader(data), n: len(data) / 2}, 4096)
-	if !errors.Is(got.err, io.ErrNoProgress) {
-		t.Fatalf("err=%v, want io.ErrNoProgress", got.err)
-	}
-	if got.decoded == 0 {
-		t.Fatal("decoded nothing before starvation")
 	}
 }

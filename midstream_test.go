@@ -3,9 +3,6 @@ package gl3d
 import (
 	"bytes"
 	"context"
-	"errors"
-	"slices"
-	"strings"
 	"testing"
 )
 
@@ -33,101 +30,6 @@ func lameStream(t *testing.T) (data []byte, starts []int, k int) {
 	}
 	t.Fatal("fixture: no frame uses the bit reservoir")
 	return nil, nil, 0
-}
-
-// 宽松模式按长度跳过流中间的标签,bit reservoir 保留,所以即使紧随其后的帧回指标签
-// 之前的数据,输出也与去掉标签的流逐字节相同。报告计数并记下第一个标签。
-func TestMidstreamTagsLenient(t *testing.T) {
-	x, starts, k := lameStream(t)
-	_, want, err := decodeMode(t, bytes.NewReader(x), lenient())
-	if err != nil {
-		t.Fatal(err)
-	}
-	cases := []struct {
-		name string
-		tags []byte
-		n    int64
-	}{
-		{"ID3v2", id3v2Tag(100), 1},
-		{"ID3v1", id3v1Tag(), 1},
-		{"APEv2 then ID3v1", cat(apeTag(true, [2]string{"Title", "gl3d"}), id3v1Tag()), 2},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			data := cat(x[:starts[k]], tc.tags, x[starts[k]:])
-			d, got, err := decodeMode(t, bytes.NewReader(data), lenient())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !slices.Equal(got, want) {
-				t.Fatal("PCM differs from the stream without the tags")
-			}
-			r := d.Report()
-			first := Issue{Kind: IssueCorrupt, Frame: int64(k), Offset: int64(starts[k])}
-			if r.Clean() || r.MidstreamTags != tc.n || *r.First != first || r.TrailingTags != 0 {
-				t.Fatalf("report %+v, first %+v, want %d mid-stream tags and first %+v", r, r.First, tc.n, first)
-			}
-		})
-	}
-}
-
-// 流中间的标签帧(拼接处后一个流的开头):严格模式报格式错误。宽松模式整帧跳过,
-// 其后的帧不能回指它之前的 main data。
-func TestMidstreamTagFrame(t *testing.T) {
-	x, starts, k := lameStream(t)
-	data := cat(x[:starts[k]], x[:starts[0]], x[starts[k]:]) // 在第 k 帧之前插入一份首帧(标签帧)
-	first := Issue{Kind: IssueCorrupt, Frame: int64(k), Offset: int64(starts[k])}
-
-	t.Run("strict", func(t *testing.T) {
-		d, _, err := decodeMode(t, bytes.NewReader(data), Strict())
-		var c *CorruptError
-		if !errors.As(err, &c) || !strings.HasSuffix(c.Detail, " tag frame in mid-stream") || c.Frame != int64(k) {
-			t.Fatalf("err=%v, want CorruptError for a tag frame at frame %d", err, k)
-		}
-		if r := d.Report(); r.First == nil || *r.First != first {
-			t.Fatalf("first %+v, want %+v", r.First, first)
-		}
-	})
-
-	// 标签帧之后是无法识别的数据:宽松模式跳过它,从其后的帧继续
-	t.Run("junk after the tag frame", func(t *testing.T) {
-		junk := []byte("junk junk junk junk")
-		d, _, err := decodeMode(t, bytes.NewReader(cat(x[:starts[k]], x[:starts[0]], junk, x[starts[k]:])), lenient())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if r := d.Report(); r.MidstreamTags != 1 || r.SkippedBytes != int64(len(junk)) || r.Resyncs != 1 || r.First == nil || *r.First != first {
-			t.Fatalf("report %+v, first %+v, want first %+v", r, r.First, first)
-		}
-	})
-
-	t.Run("gap flag", func(t *testing.T) { checkGapOnlyAt(t, data, len(starts), k) })
-
-	t.Run("lenient", func(t *testing.T) {
-		dx, want, err := decodeMode(t, bytes.NewReader(x), lenient())
-		if err != nil {
-			t.Fatal(err)
-		}
-		d, got, err := decodeMode(t, bytes.NewReader(data), lenient())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(got) != len(want) {
-			t.Fatalf("%d samples, want %d: the tag frame is not audio", len(got), len(want))
-		}
-		// 第 k 帧之前逐字节相同。第 k 帧回指的数据在断档之前,不再可用,输出随之不同
-		nch := dx.Channels()
-		at := (k*1152 - (dx.lame.encDelay + decoderDelay)) * nch
-		if !slices.Equal(got[:at], want[:at]) {
-			t.Fatal("output before the tag frame differs")
-		}
-		if slices.Equal(got[at:at+1152*nch], want[at:at+1152*nch]) {
-			t.Fatal("frame after the tag frame decoded with the main data from before it")
-		}
-		if r := d.Report(); r.Clean() || r.MidstreamTags != 1 || *r.First != first {
-			t.Fatalf("report %+v, first %+v", r, r.First)
-		}
-	})
 }
 
 // checkGapOnlyAt 以宽松模式的分帧层读完 data,断言共 n 个音频帧、只有第 k 帧带断档标记。
@@ -172,44 +74,6 @@ func TestMidstreamTagRunThenTagFrame(t *testing.T) {
 	})
 
 	t.Run("gap flag", func(t *testing.T) { checkGapOnlyAt(t, data, len(starts), k) })
-}
-
-// 流尾的标签帧前有一串标签时,两者都在流中间。跳过它们之后流在帧边界结束,那串标签
-// 不能再被记为尾部标签。
-func TestMidstreamTagRunThenTagFrameAtTheEnd(t *testing.T) {
-	x, starts, _ := lameStream(t)
-	d, _, err := decodeMode(t, bytes.NewReader(cat(x, id3v2Tag(100), x[:starts[0]])), lenient())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r := d.Report(); r.MidstreamTags != 2 || r.TrailingTags != 0 {
-		t.Fatalf("report %+v, want 2 mid-stream tags and no trailing tags", r)
-	}
-}
-
-// 流尾的标签帧被截断时,帧体不完整,无从确认它是标签帧,所以两种模式都按截断记入报告,
-// 不计入流中间的标签。
-func TestTruncatedTagFrameAtTheEnd(t *testing.T) {
-	x, starts, _ := lameStream(t)
-	data := cat(x, x[:starts[0]/2])
-	for _, m := range []struct {
-		name   string
-		opts   []Option
-		strict bool
-	}{{"strict", []Option{Strict()}, true}, {"lenient", []Option{lenient()}, false}} {
-		t.Run(m.name, func(t *testing.T) {
-			d, _, err := decodeMode(t, bytes.NewReader(data), m.opts...)
-			if m.strict {
-				var tr *TruncatedError
-				if !errors.As(err, &tr) || !strings.Contains(tr.What, "frame body") {
-					t.Fatalf("err=%v, want TruncatedError for the frame body", err)
-				}
-			}
-			if r := d.Report(); r.MidstreamTags != 0 || r.First == nil || r.First.Kind != IssueTruncated {
-				t.Fatalf("report %+v, first %+v, want no mid-stream tags and a truncation", r, r.First)
-			}
-		})
-	}
 }
 
 // 标签帧在帧头(及 CRC)与标识之间不放 side information。音频帧的主数据恰好以

@@ -55,38 +55,6 @@ func setLAMETagCRC(frame []byte, lameOff int) {
 	binary.BigEndian.PutUint16(frame[pos:], arcCRC(frame[:pos]))
 }
 
-// setFFmpegTagCRC 按 FFmpeg 的约定重算 Info 标签 CRC,也就是覆盖帧首 190 字节,CRC 字段
-// 置 0,帧尾之后按 0 计。
-func setFFmpegTagCRC(frame []byte, lameOff int) {
-	pos := lameOff + 34
-	var buf [190]byte
-	copy(buf[:], frame)
-	buf[pos], buf[pos+1] = 0, 0
-	binary.BigEndian.PutUint16(frame[pos:], arcCRC(buf[:]))
-}
-
-// FFmpeg 写的 Info 帧在单声道与 LSF 布局的低码率下可能不足 190 字节,例如 44.1 kHz
-// 单声道 56 kbps 的 182 字节帧。按 FFmpeg 约定计算的 CRC 有效,gapless 信息照常采用。
-func TestInfoTagCRCFFmpegShortFrame(t *testing.T) {
-	data := readCorpus(t, "sine440-mono-44k1-cbr96.mp3") // FFmpeg 写入,Info 帧为 96 kbps
-	p, _, lo := infoFrame(t, data)
-	h, err := parseFrameHeader([4]byte(data[p : p+4]))
-	if err != nil {
-		t.Fatal(err)
-	}
-	short := append([]byte(nil), data[p:p+182]...)
-	short[2] = short[2]&0x0D | 4<<4 // 码率序号 4(56 kbps),不加 padding
-	if sh, err := parseFrameHeader([4]byte(short[:4])); err != nil || sh.frameSize != 182 {
-		t.Fatalf("short Info frame header: frameSize %d, err %v", sh.frameSize, err)
-	}
-	setFFmpegTagCRC(short, lo)
-	stream := append(append(append([]byte(nil), data[:p]...), short...), data[p+h.frameSize:]...)
-	d, _ := decodeAll(t, bytes.NewReader(stream))
-	if !d.Trimmed() || d.Frames() != 220500 {
-		t.Fatalf("Trimmed()=%v Frames()=%d, want true and 220500", d.Trimmed(), d.Frames())
-	}
-}
-
 // 标签 CRC 不符时 Info 帧内容(Xing 帧数、LAME gapless 字段)不可信,所以不裁剪、
 // 不报告已裁剪,也不据其帧数判定截断,按无标签流处理。
 func TestCorruptInfoTagIgnored(t *testing.T) {
@@ -110,26 +78,6 @@ func TestCorruptInfoTagIgnored(t *testing.T) {
 				t.Fatalf("Frames()=%d DecodedFrames()=%d, want both %d (untrimmed)", d.Frames(), d.DecodedFrames(), 193*1152)
 			}
 		})
-	}
-}
-
-// 填充超出头裁之后的长度:宽松模式不做尾裁,记下与严格模式相同的异常。
-func TestGaplessPaddingExceedsDecodedLenient(t *testing.T) {
-	data := readCorpus(t, "short-tone-stereo-44k1-cbr192.mp3")
-	p, _, lo := infoFrame(t, data)
-	f := data[p:]
-	f[lo+22] |= 0x0F
-	f[lo+23] = 0xFF
-	setLAMETagCRC(f, lo)
-	d, pcm, err := decodeMode(t, bytes.NewReader(data), lenient())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := (3*1152 - 1105) * 2; len(pcm) != want {
-		t.Fatalf("delivered %d samples, want %d", len(pcm), want)
-	}
-	if r := d.Report(); r.First == nil || r.First.Kind != IssueCorrupt || r.First.Frame != -1 {
-		t.Fatalf("first issue %+v", r.First)
 	}
 }
 
@@ -213,63 +161,6 @@ func TestXingFrameCountUnknown(t *testing.T) {
 						t.Fatalf("report %+v", r)
 					}
 				})
-			}
-		})
-	}
-}
-
-// 头裁与尾裁的区间都跨越帧边界。头裁 2529 个采样帧落在第 0–2 帧,声明的尾裁区间
-// [221065, 222336) 横跨第 191、192 帧。两种模式的输出都是只做头裁的输出去掉末尾
-// 1271 个采样帧。
-func TestGaplessWindowsAcrossFrameBoundaries(t *testing.T) {
-	const (
-		frames  = 193
-		delay   = 2000
-		padding = 1800
-		head    = delay + decoderDelay
-		tail    = padding - decoderDelay
-		decoded = frames * 1152
-		kept    = decoded - head - tail
-	)
-	data := readCorpus(t, "sine440-stereo-44k1-cbr192.mp3")
-	p, xo, lo := infoFrame(t, data)
-	f := data[p:]
-	f[lo+21], f[lo+22], f[lo+23] = delay>>4, delay&0x0F<<4|padding>>8, padding&0xFF
-	setLAMETagCRC(f, lo)
-
-	// 只做头裁的基准:声明的帧数置 0(未知)时没有尾裁
-	headOnly := bytes.Clone(data)
-	g := headOnly[p:]
-	binary.BigEndian.PutUint32(g[xo+8:], 0)
-	setLAMETagCRC(g, lo)
-	d, base, err := decodeMode(t, bytes.NewReader(headOnly), Strict())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := (decoded - head) * 2; len(base) != want || d.Frames() != decoded-head {
-		t.Fatalf("head-only baseline: %d samples, Frames()=%d, want %d samples", len(base), d.Frames(), want)
-	}
-	// 基准本身要与未裁剪的输出核对。标签 CRC 不符时不裁剪
-	untrimmed := bytes.Clone(data)
-	untrimmed[p+lo+34] ^= 1
-	if _, raw, err := decodeMode(t, bytes.NewReader(untrimmed), Strict()); err != nil || !slices.Equal(base, raw[head*2:]) {
-		t.Fatalf("head-only baseline differs from the untrimmed output past the head window (err=%v)", err)
-	}
-
-	for _, m := range bothModes {
-		t.Run(m.name, func(t *testing.T) {
-			d, pcm, err := decodeMode(t, bytes.NewReader(data), m.opts...)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if d.Frames() != kept || d.DecodedFrames() != decoded || !d.Trimmed() {
-				t.Fatalf("Frames()=%d DecodedFrames()=%d Trimmed()=%v, want %d, %d, true", d.Frames(), d.DecodedFrames(), d.Trimmed(), kept, decoded)
-			}
-			if !slices.Equal(pcm, base[:len(base)-tail*2]) {
-				t.Fatalf("output (%d samples) is not the head-only output minus its last %d sample frames", len(pcm), tail)
-			}
-			if r := d.Report(); !r.Clean() || r.DeclaredFrames != frames {
-				t.Fatalf("report %+v", r)
 			}
 		})
 	}

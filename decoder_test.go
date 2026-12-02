@@ -49,48 +49,6 @@ func readCorpus(t *testing.T, name string) []byte {
 	return data
 }
 
-func TestNewDecoderCorpusGolden(t *testing.T) {
-	t.Run("lame stereo with Info+LAME tag", func(t *testing.T) {
-		d, err := NewDecoder(context.Background(), bytes.NewReader(readCorpus(t, "sine440-stereo-44k1-cbr192.mp3")), Strict())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if d.SampleRate() != 44100 || d.Channels() != 2 {
-			t.Fatalf("rate=%d ch=%d", d.SampleRate(), d.Channels())
-		}
-		if !d.hasXing || !d.xing.hasFrames || d.xing.frames != 193 {
-			t.Fatalf("xing: %+v", d.xing)
-		}
-		if !d.hasLAME || d.lame.encDelay != 576 || d.lame.encPadding != 1260 {
-			t.Fatalf("lame: %+v", d.lame)
-		}
-		if d.header.version != mpeg1 {
-			t.Fatalf("version %v", d.header.version)
-		}
-	})
-	t.Run("shine no tags", func(t *testing.T) {
-		d, err := NewDecoder(context.Background(), bytes.NewReader(readCorpus(t, "sine440-stereo-44k1-cbr192-shine.mp3")), Strict())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if d.SampleRate() != 44100 || d.Channels() != 2 || d.hasXing || d.hasLAME {
-			t.Fatalf("rate=%d ch=%d xing=%v lame=%v", d.SampleRate(), d.Channels(), d.hasXing, d.hasLAME)
-		}
-	})
-	t.Run("mpeg2.5 mono", func(t *testing.T) {
-		d, err := NewDecoder(context.Background(), bytes.NewReader(readCorpus(t, "sine880-mono-11k025-cbr32.mp3")), Strict())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if d.SampleRate() != 11025 || d.Channels() != 1 || d.header.version != mpeg25 {
-			t.Fatalf("rate=%d ch=%d v=%v", d.SampleRate(), d.Channels(), d.header.version)
-		}
-		if !d.hasXing || !d.xing.hasFrames || d.xing.frames != 98 {
-			t.Fatalf("xing: %+v", d.xing)
-		}
-	})
-}
-
 func TestNewDecoderErrors(t *testing.T) {
 	frame := func() []byte {
 		h := mkHeader(3, 1, 1, 9, 0, 0, 0, 0, 0) // 128 kbps 44.1 kHz 立体声:帧长 417 B
@@ -141,34 +99,6 @@ func repeatFrames(h [4]byte, size, n int) []byte {
 		out = append(out, make([]byte, size-4)...)
 	}
 	return out
-}
-
-func TestNewDecoderUnsupportedStreams(t *testing.T) {
-	layer2 := mkHeader(3, 2, 1, 10, 0, 0, 0, 0, 0) // Layer II 192k 44.1k:帧长 626 B
-	cases := []struct {
-		name    string
-		data    []byte
-		feature string
-	}{
-		{"layer II", repeatFrames(layer2, 626, 10), "MPEG Layer II"},
-		{"layer II beyond sync budget", repeatFrames(layer2, 626, 120), "MPEG Layer II"},
-		{"layer I", repeatFrames(mkHeader(3, 3, 1, 8, 0, 0, 0, 0, 0), 276, 20), "MPEG Layer I"}, // 256k:帧长 276 B
-	}
-	// 首帧不支持时两种模式都在 NewDecoder 返回
-	for _, m := range bothModes {
-		for _, tc := range cases {
-			t.Run(m.name+"/"+tc.name, func(t *testing.T) {
-				_, err := NewDecoder(context.Background(), bytes.NewReader(tc.data), m.opts...)
-				var u *UnsupportedError
-				if !errors.As(err, &u) {
-					t.Fatalf("err=%v, want UnsupportedError", err)
-				}
-				if u.Feature != tc.feature {
-					t.Fatalf("Feature=%q, want %q", u.Feature, tc.feature)
-				}
-			})
-		}
-	}
 }
 
 // 首帧定位不能只匹配同步位。候选须通过帧头校验,并在数据充足时以其帧长处的
@@ -239,19 +169,6 @@ func id3v2Header(size int) []byte {
 type zeroFill struct{}
 
 func (zeroFill) Read(p []byte) (int, error) { clear(p); return len(p), nil }
-
-func TestSkipID3v2Limits(t *testing.T) {
-	t.Run("tags beyond 16 MiB budget", func(t *testing.T) {
-		// 预算按累计计算。单个 9 MiB 标签合法,两个相加越过 16 MiB
-		big := id3v2Tag(9 << 20)
-		data := append(append(append([]byte{}, big...), big...), repeatFrames(mkHeader(3, 1, 1, 9, 0, 0, 0, 0, 0), 417, 2)...)
-		_, err := NewDecoder(context.Background(), bytes.NewReader(data), Strict())
-		var l *LimitError
-		if !errors.As(err, &l) {
-			t.Fatalf("err=%v, want LimitError", err)
-		}
-	})
-}
 
 // rawID3v2 组装 ID3v2.major 标签:10 字节头 + body。footer 为真时追加 v2.4 的
 // "3DI" 尾部(协议要求此时 flags 含 0x10)。

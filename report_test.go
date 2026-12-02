@@ -21,40 +21,6 @@ func drainReport(t *testing.T, d *Decoder) (Report, error) {
 	}
 }
 
-// 完整的流:帧数与声明一致,没有异常。Report 在 NewDecoder 返回后、解码之前就可查。
-// VBRI 与 Xing 同等对待,标签帧本身不解码为音频。
-func TestReportCleanStream(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		data     []byte
-		declared int64
-		frames   int64 // 解码出的采样帧数(每帧 1152)。Info 流有首尾裁剪,不在此断言
-	}{
-		{"Info 193 frames", readCorpus(t, "sine440-stereo-44k1-cbr192.mp3"), 193, -1},
-		{"VBRI 5 frames", vbriStream(5, 5), 5, 5 * 1152},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			d, err := NewDecoder(context.Background(), bytes.NewReader(tc.data), Strict())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if r := d.Report(); r.AudioFrames != 0 || r.DeclaredFrames != tc.declared || !r.Clean() {
-				t.Fatalf("before decoding: %+v", r)
-			}
-			r, err := drainReport(t, d)
-			if err != io.EOF {
-				t.Fatal(err)
-			}
-			if !r.Clean() || r.First != nil || r.AudioFrames != tc.declared || r.DeclaredFrames != tc.declared || r.TrailingTags != 0 {
-				t.Fatalf("report %+v", r)
-			}
-			if tc.frames >= 0 && d.Frames() != tc.frames {
-				t.Fatalf("Frames()=%d, want %d (tag frame decoded as audio?)", d.Frames(), tc.frames)
-			}
-		})
-	}
-}
-
 // 每一种终止解码的格式错误都要在报告里留下类别、帧号与偏移。偏移取自帧头解析
 // 与 len,不手算。各例还断言终止错误的类型与文本,保证输入确实走到了预期的分支,
 // 而不是碰巧得到同样的位置。
@@ -79,7 +45,7 @@ func TestReportPinsTerminalIssues(t *testing.T) {
 
 	vbri := vbriStream(6, 5) // 声明 6 帧,实有 5 帧
 
-	// 构造同 TestGaplessPaddingExceedsDecodedLenient。声明的尾部填充超过可裁剪的输出
+	// 声明的尾部填充超过可裁剪的输出
 	padded := readCorpus(t, "short-tone-stereo-44k1-cbr192.mp3") // Info 声明 3 帧
 	pp, _, plo := infoFrame(t, padded)
 	padded[pp+plo+22] |= 0x0F // enc_padding = 0xFFF

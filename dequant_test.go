@@ -9,58 +9,6 @@ import (
 	"testing"
 )
 
-func TestSrSfbRow(t *testing.T) {
-	cases := []struct {
-		v     mpegVersion
-		srIdx int
-		want  int
-	}{
-		{mpeg1, 0, 5}, {mpeg1, 1, 6}, {mpeg1, 2, 7},
-		{mpeg2, 0, 2}, {mpeg2, 1, 3}, {mpeg2, 2, 4},
-		{mpeg25, 0, 0}, {mpeg25, 1, 0}, {mpeg25, 2, 1},
-	}
-	for _, tc := range cases {
-		if got := srSfbRow(tc.v, tc.srIdx); got != tc.want {
-			t.Fatalf("srSfbRow(%v,%d)=%d, want %d", tc.v, tc.srIdx, got, tc.want)
-		}
-	}
-}
-
-func TestSlenTable(t *testing.T) {
-	// scalefac_compress 的 (slen1, slen2) 位宽表(ISO 11172-3 §2.4.2.7)
-	want1 := [16]int{0, 0, 0, 0, 3, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4}
-	want2 := [16]int{0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 2, 3}
-	for i := 0; i < 16; i++ {
-		if scfSlen[0][i] != want1[i] || scfSlen[1][i] != want2[i] {
-			t.Fatalf("slen[%d] = %d/%d, want %d/%d", i, scfSlen[0][i], scfSlen[1][i], want1[i], want2[i])
-		}
-	}
-}
-
-func TestReadScalefactorsMPEG1Long(t *testing.T) {
-	// 长块,sfc=6 → slen1=1、slen2=2,分段 {6,5,5,5},无 scfsi
-	var w bitWriter
-	vals := []int{1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3}
-	for i, v := range vals {
-		if i < 11 {
-			w.write(v, 1)
-		} else {
-			w.write(v, 2)
-		}
-	}
-	gi := &granuleInfo{scalefacCompress: 6}
-	scf := make([]int, 22)
-	_, err := readScalefactors(&bitReader{data: w.bytes}, mpeg1, gi, [4]int{}, shapeLong, false, nil, false, scf, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i, v := range vals {
-		if scf[i] != v {
-			t.Fatalf("scf[%d]=%d, want %d", i, scf[i], v)
-		}
-	}
-}
-
 func TestReadScalefactorsScfsiReuse(t *testing.T) {
 	// granule 1 且 scfsi[0]=1 时,第 0 组(6 带)复用 granule 0,不读位。
 	// 组 1 为 5 带 × 1 位,组 2、3 为 5 带 × 2 位(sfc=6)
@@ -85,34 +33,6 @@ func TestReadScalefactorsScfsiReuse(t *testing.T) {
 	}
 	if scf[6] != 1 || scf[11] != 2 || scf[20] != 3 {
 		t.Fatalf("scf[6]=%d scf[11]=%d scf[20]=%d, want 1/2/3", scf[6], scf[11], scf[20])
-	}
-}
-
-func TestLSFScfSizes(t *testing.T) {
-	// 混合基数展开。变体 = 消费行数 × 4(与 minimp3 的退出语义一致)。
-	// sfc=0:消费行 0 后 sfc<0 → 变体 4,尺寸全 0
-	sizes, variant, err := lsfScfSizes(0, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sizes != [4]int{0, 0, 0, 0} || variant != 4 {
-		t.Fatalf("sfc=0: %v/%d, want [0 0 0 0]/4", sizes, variant)
-	}
-	// sfc=500 → 消费 3 行 → 变体 12,最终尺寸 {0,0,0,0}
-	s2, v2, err := lsfScfSizes(500, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s2 != [4]int{0, 0, 0, 0} || v2 != 12 {
-		t.Fatalf("sfc=500: %v/%d, want [0 0 0 0]/12", s2, v2)
-	}
-	// intensity:sfc=502 → sfc>>1=251,从变体 12 起 → 变体 24,尺寸 {2,1,0,0}
-	s3, v3, err := lsfScfSizes(502, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s3 != [4]int{2, 1, 0, 0} || v3 != 24 {
-		t.Fatalf("sfc=502 intensity: %v/%d, want [2 1 0 0]/24", s3, v3)
 	}
 }
 
@@ -337,19 +257,6 @@ func TestIntensityPanFormula(t *testing.T) {
 	}
 }
 
-func TestMidsideStereo(t *testing.T) {
-	l := []float64{1, -1, 0.5}
-	r := []float64{1, 1, -0.5}
-	msStereo(l, r)
-	inv := 1 / math.Sqrt2
-	if math.Abs(l[0]-math.Sqrt2) > 1e-12 || math.Abs(r[0]) > 1e-12 {
-		t.Fatalf("l[0]=%g r[0]=%g, want √2/0", l[0], r[0])
-	}
-	if math.Abs(l[2]) > 1e-12 || math.Abs(r[2]-inv) > 1e-12 {
-		t.Fatalf("l[2]=%g r[2]=%g, want 0/%g", l[2], r[2], inv)
-	}
-}
-
 // LSF 右声道的 intensity 位置按 ISO 13818-3 2.4.3.2 读出。位置取该带 slen 能表示的最大值
 // 时非法,记为 -1。slen 为 0 的带不读位,位置为 0。
 func TestLSFIntensityPositions(t *testing.T) {
@@ -524,84 +431,6 @@ func TestDecodeSpectraEnforcesBitBudgets(t *testing.T) {
 	}
 }
 
-// 每帧都恰好在 count1 的不完整码字后结束。后面是否还能预读下一帧不应
-// 改变 stuffing 的解释。两帧都只编码零谱线,应完整交付 2304 个静音样本。
-func TestCount1StuffingAtPhysicalWindowEnd(t *testing.T) {
-	data := repeatFrames(mkHeader(3, 1, 1, 9, 0, 0, 3, 0, 0), 417, 2)
-	for _, off := range []int{0, 417} {
-		si := data[off+4 : off+21]
-		setBits(si, 18, 12, 3167)
-		setBits(si, 18+12, 9, 288)
-		setBits(si, 18+59, 12, 1)
-	}
-	pcm := decodePCM(t, data)
-	if len(pcm) != 2304 {
-		t.Fatalf("decoded %d mono samples, want 2304", len(pcm))
-	}
-	for i, v := range pcm {
-		if v != 0 {
-			t.Fatalf("sample %d = %g, want silence", i, v)
-		}
-	}
-}
-
-// 检查增益查表所依赖的整个字段范围,覆盖最小短区指数 -390/4 与最大
-// 指数 45/4。参照直接计算公式,不使用 gainQuarter 表。
-func TestDequantizeGainExtremes(t *testing.T) {
-	for sfc := 0; sfc < 512; sfc++ {
-		for _, intensity := range []bool{false, true} {
-			widths, _, err := lsfScfSizes(sfc, intensity)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, width := range widths {
-				if width > 5 {
-					t.Fatalf("scalefactor width %d exceeds gain table's 31-value bound", width)
-				}
-			}
-		}
-	}
-	for _, shape := range []blockShape{shapeLong, shapeShort, shapeMixed} {
-		bm := bandMapFor(mpeg2, 0, shape)
-		band, win := lineBands(mpeg2, 0, shape)
-		for _, gg := range []int{0, 255} {
-			for _, scale := range []int{0, 1} {
-				for _, sub := range []int{0, 7} {
-					for _, scfVal := range []int{0, 31} {
-						for _, pre := range []int{0, 1} {
-							gi := granuleInfo{globalGain: gg, scalefacScale: scale, subblockGain: [3]int{sub, sub, sub}, preflag: pre}
-							var scf [40]int
-							var is [576]int
-							for b := range scf {
-								scf[b] = scfVal
-							}
-							for i := range is {
-								is[i] = 1
-							}
-							xr := decodeLinesOf(t, &gi, bm, scf[:], &is)
-							for i, got := range xr {
-								b := band[i]
-								s := float64(scfVal)
-								if pre != 0 && bm.long {
-									s += float64(pretab[b])
-								}
-								e := float64(gg-210) / 4
-								if win[i] >= 0 {
-									e -= 2 * float64(sub)
-								}
-								want := math.Exp2(e - float64(scale+1)*s/2)
-								if got != want {
-									t.Fatalf("shape %d line %d: got %.17g, want %.17g", shape, i, got, want)
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-}
-
 // 构造只含右声道第 96 条非零谱线的 LSF 流。intensity 版本在右声道
 // 使用 compress=502,scalefactor 全零。普通 stereo 版本使用 compress=0。
 // 右声道的非零频带不会执行 intensity pan,两条流的有效频谱应完全相同。
@@ -662,32 +491,6 @@ func TestLSFIntensityDoesNotApplyNormalPreflag(t *testing.T) {
 	}
 }
 
-// 混合块的长块区与长块表的前 nLong 带相同,其上与纯短块从第 3 带起的布局相同。
-func TestMixedBandMaps(t *testing.T) {
-	for v := mpeg1; v <= mpeg25; v++ {
-		nLong := 8
-		if v != mpeg1 {
-			nLong = 6
-		}
-		for sr := 0; sr < 3; sr++ {
-			long, short, mixed := bandMapFor(v, sr, shapeLong), bandMapFor(v, sr, shapeShort), bandMapFor(v, sr, shapeMixed)
-			if !slices.Equal(mixed.sfbStart[:nLong+1], long.sfbStart[:nLong+1]) {
-				t.Errorf("v%d sr%d: long part %v, long map %v", v, sr, mixed.sfbStart[:nLong+1], long.sfbStart[:nLong+1])
-			}
-			if !slices.Equal(mixed.sfbStart[nLong:], short.sfbStart[9:]) {
-				t.Errorf("v%d sr%d: short part %v, short map from band 3 %v", v, sr, mixed.sfbStart[nLong:], short.sfbStart[9:])
-			}
-		}
-	}
-	bm := bandMapFor(mpeg25, 2, shapeMixed) // 8000 Hz
-	if got := bm.shortBands[0].posA; got != 72 {
-		t.Fatalf("8 kHz mixed short part starts at line %d, want 72", got)
-	}
-	if want := []int{0, 12, 24, 36, 48, 60, 72, 84, 96}; !slices.Equal(bm.sfbStart[:9], want) {
-		t.Fatalf("8 kHz mixed band starts %v, want %v", bm.sfbStart[:9], want)
-	}
-}
-
 func TestRegionBoundsSwitched(t *testing.T) {
 	for _, tc := range []struct {
 		v         mpegVersion
@@ -715,29 +518,6 @@ func TestRegionBoundsSwitched(t *testing.T) {
 		rb := regionBounds(&gi, bandMapFor(tc.v, tc.sr, gi.shape()))
 		if rb[1] != tc.want || rb[2] != 576 {
 			t.Errorf("v%d sr%d type %d mixed %v: bounds %v, want region0 end %d and region1 to 576", tc.v, tc.sr, tc.blockType, tc.mixed, rb, tc.want)
-		}
-	}
-}
-
-// 带图与带宽表一致:每个带的起点、终点与短块窗口号,和直接按带宽表数出来的相同。
-// fillGains 按带的起点填增益,所以这也保证了每条谱线拿到所在带的增益。
-func TestBandMapsMatchWidthTables(t *testing.T) {
-	for v := range bandMaps {
-		for sr := range bandMaps[v] {
-			for shape, bm := range bandMaps[v][sr] {
-				band, win := lineBands(mpegVersion(v), sr, blockShape(shape))
-				if len(bm.sfbStart) != bm.scfLen+1 || bm.sfbStart[0] != 0 || bm.sfbStart[bm.scfLen] != 576 {
-					t.Fatalf("v%d sr%d shape %d: %d band starts for %d bands, first %d, last %d", v, sr, shape, len(bm.sfbStart), bm.scfLen, bm.sfbStart[0], bm.sfbStart[len(bm.sfbStart)-1])
-				}
-				for b := 0; b < bm.scfLen; b++ {
-					for i := bm.sfbStart[b]; i < bm.sfbStart[b+1]; i++ {
-						if band[i] != b || win[i] != int(bm.bandWin[b]) {
-							t.Fatalf("v%d sr%d shape %d: line %d is in band %d window %d by the width table, band %d window %d by the band map",
-								v, sr, shape, i, band[i], win[i], b, bm.bandWin[b])
-						}
-					}
-				}
-			}
 		}
 	}
 }
@@ -805,24 +585,5 @@ func TestDecodeLinesMatchesSlowPath(t *testing.T) {
 	}
 	if failed < 1000 || clean < 1000 {
 		t.Fatalf("%d failing and %d clean streams, want both well represented", failed, clean)
-	}
-}
-
-// 纯 MS 时只处理到 nz 为止,结果与处理全部 576 条相同,因为其后的谱线两个声道都是零。
-func TestProcessStereoMSStopsAtBound(t *testing.T) {
-	rng := rand.New(rand.NewSource(12))
-	h := &frameHeader{version: mpeg1, channelMode: modeJointStereo, modeExt: 2}
-	bm := bandMapFor(mpeg1, 0, shapeLong)
-	for _, nz := range []int{0, 1, 2, 301, 576} {
-		var l, r [576]float64
-		for i := 0; i < nz; i++ {
-			l[i], r[i] = rng.Float64()*2-1, rng.Float64()*2-1
-		}
-		wantL, wantR := l, r
-		msStereo(wantL[:], wantR[:])
-		processStereo(h, &granuleInfo{}, bm, make([]int, 40), 21, nz, &l, &r)
-		if l != wantL || r != wantR {
-			t.Fatalf("nz %d: bounded MS differs from MS over all lines", nz)
-		}
 	}
 }

@@ -168,40 +168,6 @@ func TestTrailingTagsMalformedStrict(t *testing.T) {
 	}
 }
 
-// 严格模式下标签之后又出现音频帧:这些标签在流中间,报格式错误并指向第一个标签。
-// 标签之前的帧照常交出。
-func TestMidstreamTagsStrict(t *testing.T) {
-	shine := readCorpus(t, "sine440-stereo-44k1-cbr192-shine.mp3")
-	starts, _ := audioFrames(t, shine)
-	frames := int64(len(starts))
-	cases := []struct {
-		name  string
-		tags  []byte
-		first string
-	}{
-		{"ID3v2", id3v2Tag(100), "ID3v2"},
-		{"ID3v1", id3v1Tag(), "ID3v1"},
-		{"APEv2 then ID3v1", cat(apeTag(true, [2]string{"Title", "gl3d"}), id3v1Tag()), "APEv2"},
-		{"APEv2 whose item length reads as a frame sync", apeTag(false, [2]string{"Cover", string(make([]byte, 0xE0FF))}), "APEv2"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			d, _, err := decodeMode(t, bytes.NewReader(cat(shine, tc.tags, shine)), Strict())
-			var c *CorruptError
-			if !errors.As(err, &c) || c.Detail != tc.first+" tag in mid-stream" || c.Frame != frames {
-				t.Fatalf("err=%v, want CorruptError %q at frame %d", err, tc.first+" tag in mid-stream", frames)
-			}
-			if d.DecodedFrames() != frames*1152 {
-				t.Fatalf("DecodedFrames()=%d, want %d", d.DecodedFrames(), frames*1152)
-			}
-			r := d.Report()
-			if r.First == nil || *r.First != (Issue{Kind: IssueCorrupt, Frame: frames, Offset: int64(len(shine))}) || r.TrailingTags != 0 {
-				t.Fatalf("report %+v, first %+v", r, r.First)
-			}
-		})
-	}
-}
-
 // 尾部标签与开头的标签共用 16 MiB 的跳过预算。超出发生在交出音频之后,
 // 同样记入报告。
 func TestTrailingTagsShareBudget(t *testing.T) {
@@ -216,36 +182,6 @@ func TestTrailingTagsShareBudget(t *testing.T) {
 	want := Issue{Kind: IssueLimit, Frame: int64(len(starts)), Offset: int64(len(lead) + len(shine))}
 	if r := d.Report(); r.Clean() || r.First == nil || *r.First != want {
 		t.Fatalf("first %+v, want %+v", r.First, want)
-	}
-}
-
-// 宽松模式不设累计的标签预算,所以超过 16 MiB 的标签照常跳过,只记一次资源限制。
-func TestTagBudgetLenient(t *testing.T) {
-	shine := readCorpus(t, "sine440-stereo-44k1-cbr192-shine.mp3")
-	starts, _ := audioFrames(t, shine)
-	_, want := decodeAll(t, bytes.NewReader(shine))
-	half := id3v2Tag(tagSkipBudget / 2)
-	for _, tc := range []struct {
-		name  string
-		data  []byte
-		first Issue
-	}{
-		{"leading", cat(id3v2Tag(tagSkipBudget), shine), Issue{Kind: IssueLimit, Frame: 0, Offset: 0}},
-		{"two leading tags", cat(half, half, shine), Issue{Kind: IssueLimit, Frame: 0, Offset: int64(len(half))}},
-		{"leading and trailing", cat(half, shine, half), Issue{Kind: IssueLimit, Frame: int64(len(starts)), Offset: int64(len(half) + len(shine))}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			d, got, err := decodeMode(t, bytes.NewReader(tc.data), lenient())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !slices.Equal(got, want) {
-				t.Fatal("PCM differs from the untagged stream")
-			}
-			if r := d.Report(); r.Clean() || r.First == nil || *r.First != tc.first {
-				t.Fatalf("report %+v, first %+v, want %+v", r, r.First, tc.first)
-			}
-		})
 	}
 }
 

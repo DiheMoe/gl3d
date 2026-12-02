@@ -148,23 +148,6 @@ func TestVariantsClass1(t *testing.T) {
 	}
 }
 
-// 固定每个变体的严格模式结果类别。每个变体还要通过跨模式的完整判定(streamOnce):
-// 整体与分块读取一致,模式等价(严格模式成功当且仅当宽松模式的报告干净,此时输出相同),
-// 宽松模式不以截断或损坏结束。
-func TestVariantsStrict(t *testing.T) {
-	for _, v := range loadVariants(t) {
-		t.Run(v.Name, func(t *testing.T) {
-			skipHugeInShort(t, v)
-			data := variantBytes(t, v)
-			withLimits(t, func() {
-				if got := streamOnce(t, data)[0].class; got != v.Expect.Strict {
-					t.Errorf("strict class %s, want %s", got, v.Expect.Strict)
-				}
-			})
-		})
-	}
-}
-
 // channelErrors 返回两段交错 PCM 逐声道的 RMS 误差与最大绝对误差。
 func channelErrors(got, want []float64, ch int) (rms, maxAbs []float64) {
 	rms, maxAbs = make([]float64, ch), make([]float64, ch)

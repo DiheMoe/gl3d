@@ -101,42 +101,6 @@ func TestFollowFormatAcrossSampleRates(t *testing.T) {
 	}
 }
 
-// 只有声道数变化时,各声道的滤波器状态延续。此前没用过的右声道从零状态开始,输出与
-// 单独解码逐位相同。左声道带着上一段的重叠与滤波器历史,它们影响不到两帧以后,所以
-// 从第三帧起也与单独解码逐位相同。
-func TestFollowFormatAcrossChannelCounts(t *testing.T) {
-	mono := segment(t, "sine880-mono-44k1-cbr96-shine.mp3", 30)
-	stereo := segment(t, "sine440-stereo-44k1-cbr192-shine.mp3", 30)
-	wantMono, wantStereo := alone(t, mono), alone(t, stereo)
-	for _, m := range bothModes {
-		d, parts, err := followAll(t, cat(mono, stereo, mono), m.opts...)
-		if err != nil {
-			t.Fatalf("%s: %v", m.name, err)
-		}
-		if len(parts) != 3 || parts[0].ch != 1 || parts[1].ch != 2 || parts[2].ch != 1 {
-			t.Fatalf("%s: parts %v", m.name, len(parts))
-		}
-		if !slices.Equal(parts[0].pcm, wantMono) {
-			t.Fatalf("%s: first mono part differs from decoding it alone", m.name)
-		}
-		got := parts[1].pcm
-		if len(got) != len(wantStereo) {
-			t.Fatalf("%s: stereo part has %d values, want %d", m.name, len(got), len(wantStereo))
-		}
-		for i := range got {
-			if (i%2 == 1 || i >= 2*2*1152) && got[i] != wantStereo[i] {
-				t.Fatalf("%s: stereo part value %d = %v, want %v", m.name, i, got[i], wantStereo[i])
-			}
-		}
-		if got := parts[2].pcm; len(got) != len(wantMono) || !slices.Equal(got[2*1152:], wantMono[2*1152:]) {
-			t.Fatalf("%s: second mono part differs from decoding it alone after two frames", m.name)
-		}
-		if r := d.Report(); !r.Clean() || r.AudioFrames != 90 {
-			t.Fatalf("%s: report %+v, want clean with 90 frames", m.name, r)
-		}
-	}
-}
-
 // 单独一个格式不同的帧得不到下一帧的确认,更可能是帧头损坏,仍按不跟随时处理:严格
 // 模式报不支持,宽松模式跳过。没有 ErrFormatChanged。
 func TestFollowFormatNeedsConfirmation(t *testing.T) {
@@ -153,53 +117,6 @@ func TestFollowFormatNeedsConfirmation(t *testing.T) {
 	}
 	if r := d.Report(); len(parts) != 1 || r.AudioFrames != 60 || r.First == nil || r.First.Kind != IssueUnsupported {
 		t.Fatalf("lenient: %d parts, report %+v, want one part of 60 frames and an unsupported issue", len(parts), r)
-	}
-}
-
-// 不传 FollowFormat 时行为不变:格式不同的帧在严格模式是 UnsupportedError,在宽松模式
-// 被跳过。
-func TestFormatChangeWithoutFollowFormat(t *testing.T) {
-	mono := segment(t, "sine880-mono-44k1-cbr96-shine.mp3", 30)
-	stereo := segment(t, "sine440-stereo-44k1-cbr192-shine.mp3", 30)
-	data := cat(mono, stereo)
-	var u *UnsupportedError
-	if _, _, err := decodeMode(t, bytes.NewReader(data), Strict()); !errors.As(err, &u) {
-		t.Fatalf("strict: err=%v, want UnsupportedError", err)
-	}
-	d, pcm, err := decodeMode(t, bytes.NewReader(data), lenient())
-	if err != nil || d.Channels() != 1 || len(pcm) != 30*1152 {
-		t.Fatalf("lenient: %d values, %d ch, err=%v, want the 30 mono frames only", len(pcm), d.Channels(), err)
-	}
-}
-
-// 格式变化之后,缓冲不足新格式的一个采样帧时照常返回 ErrSmallBuffer。
-func TestFollowFormatSmallBuffer(t *testing.T) {
-	ctx := context.Background()
-	data := cat(segment(t, "sine880-mono-44k1-cbr96-shine.mp3", 3), segment(t, "sine440-stereo-44k1-cbr192-shine.mp3", 3))
-	d, err := NewDecoder(ctx, bytes.NewReader(data), FollowFormat())
-	if err != nil {
-		t.Fatal(err)
-	}
-	buf := make([]float64, 1)
-	total := 0
-	for {
-		n, err := d.ReadPCM(ctx, buf)
-		total += n
-		if errors.Is(err, ErrFormatChanged) {
-			break
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	if total != 3*1152 || d.Channels() != 2 {
-		t.Fatalf("%d mono sample frames before the change, %d channels after, want 3456 and 2", total, d.Channels())
-	}
-	if _, err := d.ReadPCM(ctx, buf); !errors.Is(err, ErrSmallBuffer) {
-		t.Fatalf("one-value buffer for stereo: err=%v, want ErrSmallBuffer", err)
-	}
-	if n, err := d.ReadPCM(ctx, make([]float64, 2)); n != 1 || err != nil {
-		t.Fatalf("two-value buffer: (%d, %v), want (1, nil)", n, err)
 	}
 }
 

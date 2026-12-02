@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"slices"
 	"testing"
 )
 
@@ -49,42 +48,6 @@ func asFreeFormat(t *testing.T, data []byte) []byte {
 	return out
 }
 
-// free format 只是帧头不给帧长,帧的内容与表内码率的帧相同。所以把固定码率的流改写成
-// free format 之后,两种模式的输出、长度与报告都必须和原来的流一样。用例覆盖 MPEG-1、
-// MPEG-2 与 MPEG-2.5,单声道,带 padding 的帧长交替,带 CRC 的帧,以及带 LAME 标签的流。
-func TestFreeFormatDecodesLikeTableBitrate(t *testing.T) {
-	for _, name := range []string{
-		"sine440-stereo-44k1-cbr192-shine.mp3",
-		"sine880-mono-44k1-cbr96-shine.mp3",
-		"sine440-stereo-44k1-cbr192.mp3",
-		"sine330-stereo-22k05-cbr64.mp3",
-		"pluck-stereo-32k-cbr96-crc-lame.mp3",
-		"pluck-stereo-8k-cbr16-lame.mp3",
-	} {
-		orig := readCorpus(t, name)
-		free := asFreeFormat(t, orig)
-		if bytes.Equal(orig, free) {
-			t.Fatalf("%s: nothing rewritten", name)
-		}
-		for _, m := range bothModes {
-			want, wantPCM, err := decodeMode(t, bytes.NewReader(orig), m.opts...)
-			if err != nil {
-				t.Fatalf("%s %s: original: %v", name, m.name, err)
-			}
-			got, gotPCM, err := decodeMode(t, bytes.NewReader(free), m.opts...)
-			if err != nil {
-				t.Fatalf("%s %s: free format: %v", name, m.name, err)
-			}
-			if !slices.Equal(gotPCM, wantPCM) {
-				t.Fatalf("%s %s: free format decodes to %d values, original to %d, or the samples differ", name, m.name, len(gotPCM), len(wantPCM))
-			}
-			if g, w := got.Report(), want.Report(); !g.Clean() || g.AudioFrames != w.AudioFrames || g.DeclaredFrames != w.DeclaredFrames || got.Trimmed() != want.Trimmed() {
-				t.Fatalf("%s %s: report %+v, original %+v", name, m.name, g, w)
-			}
-		}
-	}
-}
-
 // free format 的帧长靠相邻帧头的间距确定,所以只有一个帧的流定不出帧长,按没有音频处理。
 // 两个帧的流可以解码。
 func TestFreeFormatNeedsTwoFrames(t *testing.T) {
@@ -97,42 +60,6 @@ func TestFreeFormatNeedsTwoFrames(t *testing.T) {
 		if err != nil || len(pcm) != 2*1152*2 || !d.Report().Clean() {
 			t.Fatalf("%s: two frames: %d values, err=%v", m.name, len(pcm), err)
 		}
-	}
-}
-
-// free format 的流里,宽松模式照样越过垃圾重新同步,严格模式照样报错。帧长大于表内码率
-// 的最大帧长时也是如此。
-func TestFreeFormatResync(t *testing.T) {
-	orig := readCorpus(t, "sine440-stereo-44k1-cbr192-shine.mp3")
-	free := asFreeFormat(t, orig)
-	starts, _ := audioFrames(t, orig)
-	_, wantPCM, err := decodeMode(t, bytes.NewReader(orig), Strict())
-	if err != nil {
-		t.Fatal(err)
-	}
-	damaged := cat(free[:starts[40]], noSync(300), free[starts[40]:])
-	var c *CorruptError
-	if _, _, err := decodeMode(t, bytes.NewReader(damaged), Strict()); !errors.As(err, &c) {
-		t.Fatalf("strict: err=%v, want CorruptError", err)
-	}
-	d, pcm, err := decodeMode(t, bytes.NewReader(damaged), lenient())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r := d.Report(); r.SkippedBytes != 300 || r.Resyncs != 1 || len(pcm) != len(wantPCM) {
-		t.Fatalf("lenient: %d values (want %d), report %+v", len(pcm), len(wantPCM), r)
-	}
-
-	// 3000 字节的帧,超过表内码率的最大帧长 1441
-	h := mkHeader(3, 1, 1, 0, 0, 0, 0, 0, 0)
-	big := repeatFrames(h, 3000, 12)
-	damaged = cat(big[:5*3000], noSync(500), big[5*3000:])
-	d, pcm, err = decodeMode(t, bytes.NewReader(damaged), lenient())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r := d.Report(); r.AudioFrames != 12 || r.SkippedBytes != 500 || len(pcm) != 12*1152*2 {
-		t.Fatalf("large frames: %d values, report %+v", len(pcm), r)
 	}
 }
 

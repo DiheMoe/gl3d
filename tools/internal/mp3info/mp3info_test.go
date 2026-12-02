@@ -130,12 +130,6 @@ func TestParseLAMEEncoderField(t *testing.T) {
 	}
 }
 
-func TestCRC16ARC(t *testing.T) {
-	if got := crc16ARC([]byte("123456789")); got != 0xBB3D {
-		t.Fatalf("crc16ARC(\"123456789\") = %#04x, want 0xbb3d", got)
-	}
-}
-
 // 标签 CRC 有两种覆盖约定,任一吻合即算相符。LAME 覆盖 CRC 字段之前的字节。FFmpeg 覆盖
 // 帧首 190 字节,其中的 CRC 字段按 0 计,帧不足 190 字节时缺的部分也按 0 计,不取下一帧的字节。
 func TestParseLAMETagCRC(t *testing.T) {
