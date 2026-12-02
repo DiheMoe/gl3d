@@ -1,6 +1,7 @@
 package gl3d
 
 import (
+	"encoding/binary"
 	"math"
 )
 
@@ -278,6 +279,7 @@ type granuleSpectrum struct {
 	ist         [40]int // 仅 intensity 右声道(hasIst)。LSF 带内全 1 哨兵为 -1
 	hasIst      bool
 	transmitted int // 实际传输的 scf 带数。0 表示 scalefactor 出错已置零,processStereo 据此不做 intensity
+	nz          int // xr 中序号不小于 nz 的谱线全为零
 }
 
 // decodeSpectra 解码并反量化一个 granule/channel 的 576 条谱线。位消耗以
@@ -302,24 +304,225 @@ func decodeSpectra(h *frameHeader, si *sideInfo, gr, ch int, br *bitReader, bm *
 		clear(gs.ist[:bm.scfLen])
 		gs.hasIst, gs.transmitted = intensityR, 0
 		clear(gs.xr[:])
+		gs.nz = 0
 		br.pos = limit
 		return err
 	}
 	gs.hasIst, gs.transmitted = intensityR, transmitted
-	var is [576]int
-	nz, err := decodeHuffman(br, gi, bm, limit, &is)
+	fillGains(gi, bm, scf, &gs.xr)
+	gs.nz, err = decodeLines(br, gi, bm, limit, &gs.xr)
 	br.pos = limit
-	dequantize(gi, bm, scf, &is, nz, &gs.xr)
 	return err
 }
 
-// decodeHuffman 解出 big_values 区与 count1 区的量化值写入 is,返回有值的谱线数。出错时
-// 返回此前完整解出的谱线数与错误。
-func decodeHuffman(br *bitReader, gi *granuleInfo, bm *bandMap, limit int, is *[576]int) (int, error) {
-	pos := 0
+// decodeLines 解出 big_values 区与 count1 区的量化值,反量化后写入 xr 全部 576 条谱线,
+// 没有解出的谱线为 0,返回解出的谱线数。调用时 xr 的每条谱线须填着所在带的增益(见
+// fillGains),解出的量化值就地与它相乘。br.pos 是谱数据的起点,返回时位置不定,由调用方
+// 移到 granule 结尾。出错时此前完整解出的谱线保留。
+//
+// 谱值由 bitWindow 的三个循环解出。下面几种情形它们不处理,从当前这对谱值起交给
+// decodeLinesSlow:窗后面剩下的数据不足 8 字节而无法补位,表号无效或表里查不到码字,这对
+// 谱值越过了 limit。窗里还有至多 7 个字节没有读完,所以第一种情形最早出现在离数据末尾
+// 15 字节处。decodeLinesSlow 逐值检查,报告具体的错误。
+func decodeLines(br *bitReader, gi *granuleInfo, bm *bandMap, limit int, xr *[576]float64) (int, error) {
 	rb := regionBounds(gi, bm)
+	bigEnd := 2 * gi.bigValues
+	pos := 0
+	bw := bitWindow{left: limit - br.pos}
+	first := br.pos >> 3
+	fast := first+8 <= len(br.data)
+	if fast {
+		bw.w = binary.BigEndian.Uint64(br.data[first:]) << (br.pos & 7)
+		bw.nb = 56 - uint(br.pos&7)
+		bw.rest = br.data[first+7:]
+	}
+	for ireg := 0; fast && ireg < 3 && pos < bigEnd; ireg++ {
+		// 表按一对谱值的起点所在的 region 选取,region 边界为奇数时向上取偶
+		stop := bigEnd
+		if ireg < 2 {
+			stop = min(stop, (rb[ireg+1]+1)&^1)
+		}
+		if pos >= stop {
+			continue
+		}
+		table := gi.tableSelect[ireg]
+		if table == 0 {
+			clear(xr[pos:stop])
+			pos = stop
+			continue
+		}
+		f := huff.pair[table]
+		if f == nil {
+			fast = false
+			break
+		}
+		if linbits := uint(huffLinbits[table]); linbits == 0 {
+			pos += bw.pairs(f, xr[pos:stop])
+		} else {
+			pos += bw.pairsLinbits(f, linbits, xr[pos:stop])
+		}
+		fast = pos == stop
+	}
+	if fast {
+		n, unread := bw.quads(&huff.quad[gi.count1Table&1], xr[pos:])
+		pos += n
+		fast = !unread
+	}
+	var err error
+	if !fast {
+		br.pos = limit - bw.left
+		pos, err = decodeLinesSlow(br, gi, &rb, limit, xr, pos)
+	}
+	clear(xr[pos:])
+	return pos, err
+}
+
+// bitWindow 是 decodeLines 读谱值时的读位状态。w 的高 nb 位是码流中接下来的 nb 位,
+// 其后的字节从 rest[0] 开始。left 是到 granule 结尾还剩的位数。
+//
+// 它的三个循环各是一个单独的函数,进入时把状态取到局部变量,返回时存回。三个循环
+// 写在同一个函数里的话,同时活着的整数有二十多个,编译器会在每次迭代里把窗和计数存到
+// 栈上再取回。移位的位数都与上界相与,省掉编译器为不小于 64 的位数补的修正。
+type bitWindow struct {
+	w    uint64
+	nb   uint
+	rest []byte
+	left int
+}
+
+// pairs 用不带 linbits 的表 f 解出 big_values 区的谱值,一对一对写入 out,返回写了
+// 多少个。写不满 out 说明遇到了 decodeLines 所说的情形,状态停在没有写的那一对之前。
+//
+// 表项给出码字连同两个符号位的总位数,窗按它一次移到位,下一个码字的查表只等这一步。
+// 符号位另外取,置入乘积的符号位,所以零值与负值都没有分支。
+func (bw *bitWindow) pairs(f *huffFast, out []float64) int {
+	w, nb, rest, left := bw.w, bw.nb, bw.rest, bw.left
+	n := 0
+	for ; n+1 < len(out); n += 2 {
+		if len(rest) < 8 {
+			break
+		}
+		w |= binary.BigEndian.Uint64(rest) >> (nb & 63)
+		rest = rest[(63-nb)>>3&7:]
+		nb |= 56
+		e := f.l1[w>>56]
+		if e&huffSubFlag != 0 {
+			e = f.l2[e&0xFFFFFF+uint32(w<<8>>((64-e>>24&15)&63))]
+		}
+		total := int(e >> 16 & 63)
+		if e == 0 || total > left {
+			break
+		}
+		left -= total
+		x, y := e>>4&15, e&15
+		// 非零值后面跟一个符号位
+		nx, ny := uint64(x+15)>>4, uint64(y+15)>>4
+		ws := w << (e >> 8 & 31)
+		sx := ws >> 63 & nx
+		sy := ws << (nx & 1) >> 63 & ny
+		w <<= uint(total)
+		nb -= uint(total)
+		out[n] = math.Float64frombits(math.Float64bits(pow43[x]*out[n]) | sx<<63)
+		out[n+1] = math.Float64frombits(math.Float64bits(pow43[y]*out[n+1]) | sy<<63)
+	}
+	bw.w, bw.nb, bw.rest, bw.left = w, nb, rest, left
+	return n
+}
+
+// pairsLinbits 与 pairs 相同,用于带 linbits 的表。码字给出的值为 15 时,其后的 linbits
+// 位是要加上的增量,排在符号位之前。
+func (bw *bitWindow) pairsLinbits(f *huffFast, linbits uint, out []float64) int {
+	w, nb, rest, left := bw.w, bw.nb, bw.rest, bw.left
+	n := 0
+	for ; n+1 < len(out); n += 2 {
+		if len(rest) < 8 {
+			break
+		}
+		w |= binary.BigEndian.Uint64(rest) >> (nb & 63)
+		rest = rest[(63-nb)>>3&7:]
+		nb |= 56
+		e := f.l1[w>>56]
+		if e&huffSubFlag != 0 {
+			e = f.l2[e&0xFFFFFF+uint32(w<<8>>((64-e>>24&15)&63))]
+		}
+		total := uint(e >> 16 & 63)
+		x, y := uint(e>>4&15), uint(e&15)
+		nx, ny := uint64(x+15)>>4, uint64(y+15)>>4
+		ws := w << (e >> 8 & 31)
+		if x == 15 {
+			x += uint(ws >> ((64 - linbits) & 63))
+			ws <<= linbits & 63
+			total += linbits
+		}
+		sx := ws >> 63 & nx
+		ws <<= nx & 1
+		if y == 15 {
+			y += uint(ws >> ((64 - linbits) & 63))
+			total += linbits
+			ws <<= linbits & 63
+		}
+		sy := ws >> 63 & ny
+		if e == 0 || int(total) > left {
+			break
+		}
+		left -= int(total)
+		w <<= total & 63
+		nb -= total
+		out[n] = math.Float64frombits(math.Float64bits(pow43[x]*out[n]) | sx<<63)
+		out[n+1] = math.Float64frombits(math.Float64bits(pow43[y]*out[n+1]) | sy<<63)
+	}
+	bw.w, bw.nb, bw.rest, bw.left = w, nb, rest, left
+	return n
+}
+
+// quads 用 count1 区的表 tab 解出四元组,写入 out,返回写了多少个谱值。granule 的位
+// 耗尽、out 写满或者最后一个四元组不完整(那是 stuffing)时正常结束。unread 为真表示
+// 窗后面剩下的数据不足 8 字节而无法补位,余下的要交给 decodeLinesSlow。
+//
+// 四元组的值是 0 或 ±1,所以不做乘法:标志位为 1 的谱线保留预先填好的增益并置入符号,
+// 为 0 的谱线清零。
+func (bw *bitWindow) quads(tab *[64]uint16, out []float64) (n int, unread bool) {
+	w, nb, rest, left := bw.w, bw.nb, bw.rest, bw.left
+	for ; n+3 < len(out) && left > 0; n += 4 {
+		if len(rest) < 8 {
+			unread = true
+			break
+		}
+		w |= binary.BigEndian.Uint64(rest) >> (nb & 63)
+		rest = rest[(63-nb)>>3&7:]
+		nb |= 56
+		e := uint64(tab[w>>58])
+		total := int(e >> 4 & 15)
+		if total > left {
+			break
+		}
+		left -= total
+		ws := w << (e >> 8 & 15)
+		f0, f1, f2, f3 := e>>3&1, e>>2&1, e>>1&1, e&1
+		s0 := ws >> 63 & f0
+		ws <<= f0
+		s1 := ws >> 63 & f1
+		ws <<= f1
+		s2 := ws >> 63 & f2
+		ws <<= f2
+		s3 := ws >> 63 & f3
+		w <<= uint(total)
+		nb -= uint(total)
+		out[n] = math.Float64frombits(math.Float64bits(out[n])&-f0 | s0<<63)
+		out[n+1] = math.Float64frombits(math.Float64bits(out[n+1])&-f1 | s1<<63)
+		out[n+2] = math.Float64frombits(math.Float64bits(out[n+2])&-f2 | s2<<63)
+		out[n+3] = math.Float64frombits(math.Float64bits(out[n+3])&-f3 | s3<<63)
+	}
+	bw.w, bw.nb, bw.rest, bw.left = w, nb, rest, left
+	return n, unread
+}
+
+// decodeLinesSlow 从第 pos 条谱线、br 的当前位置起,逐值解出余下的 big_values 区与
+// count1 区并反量化,返回有值的谱线数。调用时 xr 同样须填着增益。没有解出的谱线留着
+// 增益,由调用方清零。出错时返回此前完整解出的谱线数与错误。
+func decodeLinesSlow(br *bitReader, gi *granuleInfo, rb *[4]int, limit int, xr *[576]float64, pos int) (int, error) {
 	ireg := 0
-	for pairs := gi.bigValues; pairs > 0; pairs-- {
+	for bigEnd := 2 * gi.bigValues; pos < bigEnd; pos += 2 {
 		for pos >= rb[ireg+1] && ireg < 2 {
 			ireg++
 		}
@@ -330,8 +533,8 @@ func decodeHuffman(br *bitReader, gi *granuleInfo, bm *bandMap, limit int, is *[
 		if br.pos > limit {
 			return pos, &CorruptError{Frame: -1, Detail: "part2_3_length exceeded by huffman data"}
 		}
-		is[pos], is[pos+1] = x, y
-		pos += 2
+		xr[pos] = dequantLine(x, xr[pos])
+		xr[pos+1] = dequantLine(y, xr[pos+1])
 	}
 	// count1 四元组,直到 granule 位耗尽。跨界四元组丢弃(参考实现一致行为)
 	for pos+4 <= 576 && br.pos < limit {
@@ -339,7 +542,9 @@ func decodeHuffman(br *bitReader, gi *granuleInfo, bm *bandMap, limit int, is *[
 		if !complete {
 			break
 		}
-		copy(is[pos:pos+4], q[:])
+		for i, v := range q {
+			xr[pos+i] = dequantLine(v, xr[pos+i])
+		}
 		pos += 4
 	}
 	return pos, nil
@@ -366,11 +571,12 @@ func init() {
 	}
 }
 
-// dequantize 反量化并写入 xr 全部 576 条谱线:
-// xr[i] = sign(is)·|is|^(4/3) · 2^((global_gain−210−8·subblock_gain[w])/4 − (scalefac_scale+1)·scf/2),
-// 长块 preflag 另加 pretab。增益按 scalefactor 带计算一次。nz 之后的谱线为 0。
-func dequantize(gi *granuleInfo, bm *bandMap, scf []int, is *[576]int, nz int, xr *[576]float64) {
-	var gain [40]float64
+// 反量化:xr[i] = sign(is)·|is|^(4/3) · 2^((global_gain−210−8·subblock_gain[w])/4 − (scalefac_scale+1)·scf/2),
+// 长块 preflag 另加 pretab。
+
+// fillGains 把每条谱线所在 scalefactor 带的增益写入 xr,也就是上式中 2 的幂。
+// decodeLines 把解出的量化值就地与它相乘。
+func fillGains(gi *granuleInfo, bm *bandMap, scf []int, xr *[576]float64) {
 	sfs := 2 * (gi.scalefacScale + 1)
 	for b := 0; b < bm.scfLen; b++ {
 		s := scf[b]
@@ -381,17 +587,24 @@ func dequantize(gi *granuleInfo, bm *bandMap, scf []int, is *[576]int, nz int, x
 		if w := bm.bandWin[b]; w >= 0 {
 			q -= 8 * gi.subblockGain[w]
 		}
-		gain[b] = gainQuarter[q-minGainQuarter]
-	}
-	for i := 0; i < nz; i++ {
-		switch v := is[i]; {
-		case v > 0:
-			xr[i] = pow43[v] * gain[bm.scfIdx[i]]
-		case v < 0:
-			xr[i] = -pow43[-v] * gain[bm.scfIdx[i]]
-		default:
-			xr[i] = 0
+		g := gainQuarter[q-minGainQuarter]
+		band := xr[bm.sfbStart[b]:bm.sfbStart[b+1]]
+		for ; len(band) >= 4; band = band[4:] {
+			band[0], band[1], band[2], band[3] = g, g, g, g
+		}
+		for i := range band {
+			band[i] = g
 		}
 	}
-	clear(xr[nz:])
+}
+
+// dequantLine 反量化一条谱线,v 是量化值,g 是所在带的增益。
+func dequantLine(v int, g float64) float64 {
+	switch {
+	case v > 0:
+		return pow43[v] * g
+	case v < 0:
+		return -pow43[-v] * g
+	}
+	return 0
 }

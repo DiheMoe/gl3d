@@ -183,6 +183,65 @@ func TestLSFScfSizesMatchISO13818(t *testing.T) {
 	}
 }
 
+// writeLinesT 把 576 个量化值按表 31(linbits 为 13)编成 big_values 区的码流。
+func writeLinesT(t *testing.T, w *bitWriter, is *[576]int) {
+	t.Helper()
+	abs := func(v int) int { return max(v, -v) }
+	const table = 31
+	linbits := int(huffLinbits[table])
+	for i := 0; i < 576; i += 2 {
+		x, y := is[i], is[i+1]
+		found := false
+		for _, e := range huffBigTables[table] {
+			if int(e.x) != min(abs(x), 15) || int(e.y) != min(abs(y), 15) {
+				continue
+			}
+			w.write(int(e.code), int(e.length))
+			for _, v := range []int{x, y} {
+				if abs(v) >= 15 {
+					w.write(abs(v)-15, linbits)
+				}
+				switch {
+				case v < 0:
+					w.write(1, 1)
+				case v > 0:
+					w.write(0, 1)
+				}
+			}
+			found = true
+			break
+		}
+		if !found {
+			t.Fatalf("no code for (%d, %d)", x, y)
+		}
+	}
+}
+
+// decodeLinesOf 把量化值 is 编成码流,用 gi 的增益参数经 decodeLines 解码并反量化。
+// 码流后面补 16 个字节,主循环才能一直解到最后一对。再截掉这 16 个字节解一遍,末尾走
+// decodeLinesSlow,两次的结果必须相同。
+func decodeLinesOf(t *testing.T, gi *granuleInfo, bm *bandMap, scf []int, is *[576]int) [576]float64 {
+	t.Helper()
+	var w bitWriter
+	writeLinesT(t, &w, is)
+	g := *gi
+	g.bigValues, g.tableSelect = 288, [3]int{31, 31, 31}
+	var out [2][576]float64
+	for k, data := range [][]byte{append(bytes.Clone(w.bytes), make([]byte, 16)...), w.bytes} {
+		for i := range out[k] {
+			out[k][i] = math.NaN() // 必须全部被覆写
+		}
+		fillGains(&g, bm, scf, &out[k])
+		if _, err := decodeLines(&bitReader{data: data}, &g, bm, w.nbits, &out[k]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out[0] != out[1] {
+		t.Fatal("padded and unpadded main data decode differently")
+	}
+	return out[0]
+}
+
 // 反量化逐条谱线符合 ISO 11172-3 §2.4.3.4 的公式。用例覆盖长/短/混合块、
 // subblock_gain、preflag(pretab)、scalefac_scale 与 linbits 范围的大值。
 func TestDequantizeMatchesFormula(t *testing.T) {
@@ -212,11 +271,7 @@ func TestDequantizeMatchesFormula(t *testing.T) {
 					is[i] = rng.Intn(16413) - 8206 // 15 + 13 位 linbits 的最大幅度
 				}
 			}
-			var xr [576]float64
-			for i := range xr {
-				xr[i] = math.NaN() // 必须全部被覆写
-			}
-			dequantize(gi, bm, scf, &is, 576, &xr)
+			xr := decodeLinesOf(t, gi, bm, scf, &is)
 			for i, v := range is {
 				b := bm.scfIdx[i]
 				s := float64(scf[b])
@@ -307,7 +362,7 @@ func TestLSFIntensityGains(t *testing.T) {
 		for i := range l {
 			l[i] = 1 // 右声道全为零,所以每一带都在 intensity 区
 		}
-		processStereo(h, &granuleInfo{scalefacCompress: 38<<1 | scale}, bm, pos, 21, &l, &r)
+		processStereo(h, &granuleInfo{scalefacCompress: 38<<1 | scale}, bm, pos, 21, 576, &l, &r)
 		for b := 0; b < bm.scfLen; b++ {
 			p := pos[min(b, 20)] // 最高带沿用第 20 带的位置
 			wantL, wantR := 1.0, 1.0
@@ -342,7 +397,7 @@ func TestIntensityTopBandTakesBandBelow(t *testing.T) {
 		l[i] = 1
 	}
 	r[bm.sfbStart[20]] = 1 // 第 20 带有非零谱线,所以界限在第 20 带之上
-	processStereo(h, &granuleInfo{}, bm, pos, 21, &l, &r)
+	processStereo(h, &granuleInfo{}, bm, pos, 21, 576, &l, &r)
 	kl, kr := intensityPan(2)
 	for i := range l {
 		wantL, wantR := 1.0, 0.0
@@ -384,7 +439,7 @@ func TestIntensityBoundPerShortWindow(t *testing.T) {
 		}
 		r[marker] = 1 // 窗口 0 的最后一个非零带是第 5 带,窗口 1、2 全为零
 		// 位置全为 0,两个版本的 kr 都是 1,所以做了 intensity 的谱线右声道为 1
-		processStereo(h, &granuleInfo{}, bm, make([]int, bm.scfLen), 36, &l, &r)
+		processStereo(h, &granuleInfo{}, bm, make([]int, bm.scfLen), 36, 576, &l, &r)
 		kl, _ := intensityPan(0)
 		if v != mpeg1 {
 			kl = 1
@@ -483,14 +538,13 @@ func TestDequantizeGainExtremes(t *testing.T) {
 							gi := granuleInfo{globalGain: gg, scalefacScale: scale, subblockGain: [3]int{sub, sub, sub}, preflag: pre}
 							var scf [40]int
 							var is [576]int
-							var xr [576]float64
 							for b := range scf {
 								scf[b] = scfVal
 							}
 							for i := range is {
 								is[i] = 1
 							}
-							dequantize(&gi, bm, scf[:], &is, 576, &xr)
+							xr := decodeLinesOf(t, &gi, bm, scf[:], &is)
 							for i, got := range xr {
 								b := bm.scfIdx[i]
 								s := float64(scfVal)
@@ -627,6 +681,112 @@ func TestRegionBoundsSwitched(t *testing.T) {
 		rb := regionBounds(&gi, bandMapFor(tc.v, tc.sr, gi.shape()))
 		if rb[1] != tc.want || rb[2] != 576 {
 			t.Errorf("v%d sr%d type %d mixed %v: bounds %v, want region0 end %d and region1 to 576", tc.v, tc.sr, tc.blockType, tc.mixed, rb, tc.want)
+		}
+	}
+}
+
+// 带的起点与逐条谱线的 scfIdx 一致。fillGains 按带的起点填增益,反量化的用例用 scfIdx
+// 算期望值。
+func TestBandStartsMatchLineIndex(t *testing.T) {
+	for v := range bandMaps {
+		for sr := range bandMaps[v] {
+			for shape, bm := range bandMaps[v][sr] {
+				if len(bm.sfbStart) != bm.scfLen+1 || bm.sfbStart[bm.scfLen] != 576 {
+					t.Fatalf("v%d sr%d shape %d: %d band starts for %d bands, last %d", v, sr, shape, len(bm.sfbStart), bm.scfLen, bm.sfbStart[bm.scfLen])
+				}
+				for b := 0; b < bm.scfLen; b++ {
+					for i := bm.sfbStart[b]; i < bm.sfbStart[b+1]; i++ {
+						if bm.scfIdx[i] != b {
+							t.Fatalf("v%d sr%d shape %d: line %d is in band %d by scfIdx, band %d by sfbStart", v, sr, shape, i, bm.scfIdx[i], b)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// decodeLines 与 decodeLinesSlow 对任意码流给出相同的谱线与相同的错误。码流是随机字节,
+// 起点、limit、表号(含无效的 4 与 14)、big_values 与块形都随机,所以越界、数据耗尽与
+// stuffing 都会出现。每条谱线预先填的增益各不相同,写错位置就对不上。
+func TestDecodeLinesMatchesSlowPath(t *testing.T) {
+	rng := rand.New(rand.NewSource(11))
+	var failed, clean int
+	for trial := 0; trial < 30000; trial++ {
+		data := make([]byte, rng.Intn(400))
+		for i := range data {
+			data[i] = byte(rng.Intn(256))
+		}
+		if rng.Intn(4) == 0 {
+			// 大片的 1 让码字变长,linbits 表里出现大值
+			for i := range data {
+				data[i] |= byte(rng.Intn(256))
+			}
+		}
+		gi := &granuleInfo{
+			bigValues:   rng.Intn(289),
+			tableSelect: [3]int{rng.Intn(32), rng.Intn(32), rng.Intn(32)},
+			regionCount: [2]int{rng.Intn(16), rng.Intn(8)},
+			count1Table: rng.Intn(2),
+		}
+		if rng.Intn(3) == 0 {
+			gi.bigValues = rng.Intn(40)
+		}
+		shape := blockShape(rng.Intn(3))
+		if shape != shapeLong {
+			gi.windowSwitching, gi.blockType, gi.mixedBlock = true, 2, shape == shapeMixed
+		}
+		bm := bandMapFor(mpegVersion(rng.Intn(3)), rng.Intn(3), shape)
+		start := rng.Intn(len(data)*8 + 1)
+		limit := start + rng.Intn(len(data)*8-start+1)
+
+		var fast, slow [576]float64
+		for i := range fast {
+			fast[i] = math.Exp2(float64(rng.Intn(80)-60) / 4)
+		}
+		slow = fast
+		nzFast, errFast := decodeLines(&bitReader{data: data, pos: start}, gi, bm, limit, &fast)
+		rb := regionBounds(gi, bm)
+		nz, errSlow := decodeLinesSlow(&bitReader{data: data, pos: start}, gi, &rb, limit, &slow, 0)
+		clear(slow[nz:])
+
+		if nzFast != nz {
+			t.Fatalf("trial %d: fast decoded %d lines, slow %d", trial, nzFast, nz)
+		}
+		if (errFast == nil) != (errSlow == nil) || errFast != nil && errFast.Error() != errSlow.Error() {
+			t.Fatalf("trial %d: fast err %v, slow err %v", trial, errFast, errSlow)
+		}
+		for i := range fast {
+			if math.Float64bits(fast[i]) != math.Float64bits(slow[i]) {
+				t.Fatalf("trial %d line %d: fast %v, slow %v (nz %d, err %v)", trial, i, fast[i], slow[i], nz, errSlow)
+			}
+		}
+		if errSlow != nil {
+			failed++
+		} else {
+			clean++
+		}
+	}
+	if failed < 1000 || clean < 1000 {
+		t.Fatalf("%d failing and %d clean streams, want both well represented", failed, clean)
+	}
+}
+
+// 纯 MS 时只处理到 nz 为止,结果与处理全部 576 条相同,因为其后的谱线两个声道都是零。
+func TestProcessStereoMSStopsAtBound(t *testing.T) {
+	rng := rand.New(rand.NewSource(12))
+	h := &frameHeader{version: mpeg1, channelMode: modeJointStereo, modeExt: 2}
+	bm := bandMapFor(mpeg1, 0, shapeLong)
+	for _, nz := range []int{0, 1, 2, 301, 576} {
+		var l, r [576]float64
+		for i := 0; i < nz; i++ {
+			l[i], r[i] = rng.Float64()*2-1, rng.Float64()*2-1
+		}
+		wantL, wantR := l, r
+		msStereo(wantL[:], wantR[:])
+		processStereo(h, &granuleInfo{}, bm, make([]int, 40), 21, nz, &l, &r)
+		if l != wantL || r != wantR {
+			t.Fatalf("nz %d: bounded MS differs from MS over all lines", nz)
 		}
 	}
 }

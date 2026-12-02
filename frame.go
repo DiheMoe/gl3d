@@ -37,11 +37,11 @@ func (d *Decoder) decodeFrame(ctx context.Context) error {
 	return nil
 }
 
-// decodeAudio 解码一个完整音频帧,PCM 追加到内部队列。conceal 为真时(宽松模式下
-// 确认过的帧),帧内损坏记入报告后按下列方式容错:CRC 不符照常解码,side info 非法
-// 或所需位数超出 main data 时丢弃这一帧(这一帧的 main data 仍并入 bit reservoir,
-// 供后续帧回指),scalefactor 或谱数据出错的 granule 按 decodeSpectra 留下的
-// 频谱继续。
+// decodeAudio 解码一个完整音频帧,PCM 追加到内部队列,d.direct 不为 nil 时改为写入
+// d.direct。conceal 为真时(宽松模式下确认过的帧),帧内损坏记入报告后按下列方式容错:
+// CRC 不符照常解码,side info 非法或所需位数超出 main data 时丢弃这一帧(这一帧的
+// main data 仍并入 bit reservoir,供后续帧回指),scalefactor 或谱数据出错的 granule 按
+// decodeSpectra 留下的频谱继续。
 func (d *Decoder) decodeAudio(frame []byte, fh frameHeader, conceal bool) error {
 	rep := &d.fr.rep
 	off := 4
@@ -97,7 +97,10 @@ func (d *Decoder) decodeAudio(frame []byte, fh frameHeader, conceal bool) error 
 	br := &bitReader{data: window}
 
 	n := fh.samplesPerFrame * nch
-	out := d.pcmReserve(n)
+	out := d.direct
+	if out == nil {
+		out = d.pcmReserve(n)
+	}
 	silentGr0 := false
 	for gr := 0; gr < ngr; gr++ {
 		// 码流从中途开始时,开头 granule 的数据起点可能早于流内第一个 main data
@@ -116,6 +119,7 @@ func (d *Decoder) decodeAudio(frame []byte, fh frameHeader, conceal bool) error 
 			gs := &d.spec[ch]
 			if silent {
 				clear(gs.xr[:])
+				gs.nz = 0
 				br.pos += si.gr[gr][ch].part2_3Length
 				continue
 			}
@@ -132,6 +136,11 @@ func (d *Decoder) decodeAudio(frame []byte, fh frameHeader, conceal bool) error 
 				d.prevScf[ch] = gs.scf
 			}
 		}
+		// 立体声处理把两个声道的谱线混在一起,所以非零谱线的上界取两个声道中较大的
+		nz := d.spec[0].nz
+		if nch == 2 {
+			nz = max(nz, d.spec[1].nz)
+		}
 		if nch == 2 && !silent {
 			// intensity stereo 的位置与界限按右声道的 scalefactor band 解释
 			r := &d.spec[1]
@@ -139,7 +148,7 @@ func (d *Decoder) decodeAudio(frame []byte, fh frameHeader, conceal bool) error 
 			if r.hasIst {
 				right = r.ist[:bm[1].scfLen]
 			}
-			processStereo(&fh, &si.gr[gr][1], bm[1], right, r.transmitted, &d.spec[0].xr, &r.xr)
+			processStereo(&fh, &si.gr[gr][1], bm[1], right, r.transmitted, nz, &d.spec[0].xr, &r.xr)
 		}
 		for ch := 0; ch < nch; ch++ {
 			gi := &si.gr[gr][ch]
@@ -152,19 +161,19 @@ func (d *Decoder) decodeAudio(frame []byte, fh frameHeader, conceal bool) error 
 			if gi.windowSwitching && gi.mixedBlock {
 				nLongSub = 2
 			}
-			d.chState[ch].imdctBlock(&d.spec[ch].xr, bt, nLongSub, bm[ch], &d.td)
+			d.chState[ch].imdctBlock(&d.spec[ch].xr, nz, bt, nLongSub, bm[ch], &d.td)
 			synthGranule(&d.synthSt[ch], &d.td, out[gr*576*nch+ch:], nch)
 		}
 	}
 	d.rsv.advance(mainData)
-	d.commit(out, nch) // 整帧处理完才计入队列
+	d.commit(out, nch) // 整帧处理完才交出
 	d.framesDecoded++
 	d.pcmTotal += int64(fh.samplesPerFrame)
 	return nil
 }
 
-// commit 把刚解码的一帧计入 PCM 队列。out 是这一帧的交错采样,解码序号从 pcmTotal
-// 起。落在 gapless 裁剪区间内的采样帧丢弃。
+// commit 把刚解码的一帧计入 PCM 队列,直接解码到调用方缓冲时改为记下留下的采样帧数。
+// out 是这一帧的交错采样,解码序号从 pcmTotal 起。落在 gapless 裁剪区间内的采样帧丢弃。
 func (d *Decoder) commit(out []float64, nch int) {
 	pos := d.pcmTotal
 	// 尾裁区间按帧在流中的位置给出,换算到解码序号要减去解码时丢弃的帧。换算后不低于
@@ -172,6 +181,10 @@ func (d *Decoder) commit(out []float64, nch int) {
 	shift := d.dropped * int64(d.header.samplesPerFrame)
 	keep := cutFrames(out, pos, max(d.tailFrom-shift, d.headTrim), max(d.tailTo-shift, d.headTrim), nch)
 	keep = cutFrames(keep, pos, 0, d.headTrim, nch)
+	if d.direct != nil {
+		d.directN = len(keep) / nch
+		return
+	}
 	d.pcm = d.pcm[:len(d.pcm)+len(keep)]
 }
 
@@ -241,6 +254,7 @@ func (d *Decoder) tolerate(err error) error {
 // ReadPCM 向 buf 写入交错 float64 样本,返回交付的采样帧数。零长度 buf
 // 不推进解码。len(buf) 不足一个采样帧返回 ErrSmallBuffer。正常非空请求
 // 不会无限返回 (0, nil)。流结束返回 io.EOF,此前已交付的样本有效。
+// buf 中交付的采样帧之后的部分可能被改写。
 func (d *Decoder) ReadPCM(ctx context.Context, buf []float64) (int, error) {
 	if len(buf) == 0 {
 		return 0, nil
@@ -264,11 +278,23 @@ func (d *Decoder) ReadPCM(ctx context.Context, buf []float64) (int, error) {
 			}
 			return 0, io.EOF
 		}
+		// 队列已空。buf 容得下一整帧时直接解码到 buf,省去经过队列的一次拷贝。每帧的
+		// 采样数由版本决定,整条流不变
+		if n := d.header.samplesPerFrame * nch; len(buf) >= n {
+			d.direct = buf[:n]
+		}
+		err := d.decodeFrame(ctx)
+		d.direct = nil
 		// 解码出错时,已缓冲样本照常交付,错误排空后返回
-		if err := d.decodeFrame(ctx); err != nil {
+		if err != nil {
 			d.termErr = err
 			d.finished = true
 			d.note(err)
+		}
+		if n := d.directN; n > 0 {
+			d.directN = 0
+			d.delivered += int64(n)
+			return n, nil
 		}
 	}
 }

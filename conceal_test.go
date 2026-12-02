@@ -163,7 +163,7 @@ func TestProcessStereoWithoutTransmittedScalefactors(t *testing.T) {
 		for i := range l {
 			l[i] = 1
 		}
-		processStereo(h, &granuleInfo{}, bandMapFor(mpeg1, 0, shapeLong), make([]int, 40), 0, &l, &r)
+		processStereo(h, &granuleInfo{}, bandMapFor(mpeg1, 0, shapeLong), make([]int, 40), 0, 576, &l, &r)
 		for i := range l {
 			if l[i] != tc.wantL || r[i] != tc.wantR {
 				t.Fatalf("%s: line %d = (%v, %v), want (%v, %v)", tc.name, i, l[i], r[i], tc.wantL, tc.wantR)

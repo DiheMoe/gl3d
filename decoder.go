@@ -18,12 +18,16 @@ type Decoder struct {
 	rsv     *reservoir
 	chState [2]channelState
 	synthSt [2]synthState
-	td      [32][18]float64 // IMDCT 输出暂存,两声道复用
+	td      [576]float64 // IMDCT 输出暂存,按时隙排列,两声道复用
 	si      sideInfo
 	spec    [2]granuleSpectrum
 	prevScf [2][40]int // MPEG-1 granule 0 的 scalefactor,供 scfsi 复用
 	pcm     []float64  // 交错样本队列,pcm[pcmOff:] 为待交付部分
 	pcmOff  int
+	// direct 不为 nil 时,下一帧直接解码到这里(调用方传给 ReadPCM 的缓冲),不经过队列。
+	// directN 是这一帧裁剪后留在 direct 开头的采样帧数
+	direct  []float64
+	directN int
 
 	// gapless 裁剪丢弃两个采样帧区间。头裁 [0, headTrim) 按解码序号(从第一个音频帧
 	// 起计)。尾裁 [tailFrom, tailTo) 按帧在流中的位置,没有尾裁时 tailFrom 与 tailTo

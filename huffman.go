@@ -12,12 +12,14 @@ import (
 // 在一级表直接命中。更长的码字按 8 位前缀分组,每组一张以剩余位为下标的二级表。
 // 查表结构在 init 时由 huffman_tables.go 的码字列表推导,不含新的协议数据。
 type huffDecoder struct {
-	pair  [32]*huffFast
-	quadA [64]uint16 // 以 6 位为下标,表项为 码长<<8 | 标志位(vwxy)
-	quadB [16]uint16 // 以 4 位为下标
+	pair [32]*huffFast
+	// count1 区的表 A 与表 B,都以接下来 6 位为下标。表项为
+	// 码长<<8 | 总位数<<4 | 标志位(vwxy),总位数是码长加上符号位数
+	quad [2][64]uint16
 }
 
-// huffFast 是一张 big_values 表的两级查表。叶子表项为 码长<<8 | x<<4 | y。
+// huffFast 是一张 big_values 表的两级查表。叶子表项为 总位数<<16 | 码长<<8 | x<<4 | y,
+// 总位数是码长加上非零值的符号位数,不含 linbits。
 // 子表指针表项为 1<<31 | 子表位数<<24 | 子表在 l2 中的偏移。
 // 表项为 0 表示无此码字。
 type huffFast struct {
@@ -42,11 +44,15 @@ func newHuffDecoder() *huffDecoder {
 			d.pair[t] = buildHuffFast(entries)
 		}
 	}
+	quadLeaf := func(e quadEntry) uint16 {
+		total := uint16(e.length) + uint16(bits.OnesCount8(e.flags))
+		return uint16(e.length)<<8 | total<<4 | uint16(e.flags)
+	}
 	for _, e := range huffQuadA {
-		fillPrefix(d.quadA[:], 6, uint32(e.code), int(e.length), uint16(e.length)<<8|uint16(e.flags))
+		fillPrefix(d.quad[0][:], 6, uint32(e.code), int(e.length), quadLeaf(e))
 	}
 	for _, e := range huffQuadB {
-		fillPrefix(d.quadB[:], 4, uint32(e.code), int(e.length), uint16(e.length)<<8|uint16(e.flags))
+		fillPrefix(d.quad[1][:], 6, uint32(e.code), int(e.length), quadLeaf(e))
 	}
 	return d
 }
@@ -77,7 +83,14 @@ func buildHuffFast(entries []huffEntry) *huffFast {
 	}
 	for _, e := range entries {
 		n := int(e.length)
-		leaf := uint32(n)<<8 | uint32(e.x)<<4 | uint32(e.y)
+		total := n
+		if e.x != 0 {
+			total++
+		}
+		if e.y != 0 {
+			total++
+		}
+		leaf := uint32(total)<<16 | uint32(n)<<8 | uint32(e.x)<<4 | uint32(e.y)
 		if n <= 8 {
 			fillPrefix(f.l1[:], 8, e.code, n, leaf)
 			continue
@@ -152,15 +165,13 @@ func (d *huffDecoder) extend(br *bitReader, v, linbits int) (int, error) {
 // 其符号位时返回 false,保留 br.pos,由调用方把剩余位作为 stuffing 丢弃。
 func decodeQuad(br *bitReader, tableB bool, limit int) ([4]int, bool) {
 	peek := br.peek32()
-	var e uint16
+	e := huff.quad[0][peek>>26]
 	if tableB {
-		e = huff.quadB[peek>>28]
-	} else {
-		e = huff.quadA[peek>>26]
+		e = huff.quad[1][peek>>26]
 	}
 	n := int(e >> 8)
 	// 两张表都是完备前缀码。低 4 位各表示一个必须读取符号位的非零值。
-	total := n + bits.OnesCount8(uint8(e))
+	total := int(e >> 4 & 15)
 	if br.pos+total > limit {
 		return [4]int{}, false
 	}

@@ -36,6 +36,30 @@ func (r *refSynth) column(s *[32]float64) [32]float64 {
 	return out
 }
 
+// dct32 逐点符合 32 点 DCT-II 的定义式。
+func TestDCT32MatchesDefinition(t *testing.T) {
+	rng := rand.New(rand.NewSource(3))
+	for trial := 0; trial < 20; trial++ {
+		var x, y, z [32]float64
+		for k := range x {
+			x[k] = rng.Float64()*2 - 1
+		}
+		dct32(&x, &y, &z)
+		if y != z {
+			t.Fatal("the two outputs differ")
+		}
+		for j := range y {
+			want := 0.0
+			for k := range x {
+				want += x[k] * math.Cos(float64(j*(2*k+1))*math.Pi/64)
+			}
+			if math.Abs(y[j]-want) > 1e-12 {
+				t.Fatalf("y[%d]=%.17g, want %.17g", j, y[j], want)
+			}
+		}
+	}
+}
+
 // 合成窗关于 256 对称:n 不是 64 的倍数时
 // D[512−n] = −D[n],否则相等。
 func TestSynthesisWindowSymmetry(t *testing.T) {
@@ -56,11 +80,9 @@ func TestSynthesisGranuleInterleavedMatchesDefinition(t *testing.T) {
 	var st synthState
 	var ref refSynth
 	for gr := 0; gr < 4; gr++ {
-		var td [32][18]float64
-		for sb := range td {
-			for j := range td[sb] {
-				td[sb][j] = rng.Float64()*2 - 1
-			}
+		var td [576]float64 // 按时隙排列,第 j 列在 td[32j:32j+32]
+		for i := range td {
+			td[i] = rng.Float64()*2 - 1
 		}
 		var pcm [1152]float64
 		for i := range pcm {
@@ -68,10 +90,7 @@ func TestSynthesisGranuleInterleavedMatchesDefinition(t *testing.T) {
 		}
 		synthGranule(&st, &td, pcm[:], 2)
 		for j := 0; j < 18; j++ {
-			var col [32]float64
-			for sb := range col {
-				col[sb] = td[sb][j]
-			}
+			col := [32]float64(td[j*32 : j*32+32])
 			want := ref.column(&col)
 			for i, v := range want {
 				p := 2 * (j*32 + i)

@@ -9,9 +9,26 @@ func intensityPan(pos int) (float64, float64) {
 	return t / (1 + t), 1 / (1 + t)
 }
 
+// intensity stereo 的增益每个带取一次。两张表在 init 时按公式算好,带里不再调用
+// math.Tan 与 math.Pow。
+var (
+	intensityPans [7][2]float64 // MPEG-1 位置 0..6 的 (kl, kr)
+	intensityLSF  [65]float64   // LSF 的 2^(−e/4),e = ((位置+1)>>1) << (scalefac_compress&1),至多 64
+)
+
+func init() {
+	for pos := range intensityPans {
+		intensityPans[pos][0], intensityPans[pos][1] = intensityPan(pos)
+	}
+	for e := range intensityLSF {
+		intensityLSF[e] = math.Pow(2, -float64(e)/4)
+	}
+}
+
 // msStereo 就地对一对声道做 M/S 变换:l'=(l+r)/√2,r'=(l−r)/√2。
 func msStereo(l, r []float64) {
 	inv := 1 / math.Sqrt2
+	r = r[:len(l)]
 	for i := range l {
 		m, s := l[i], r[i]
 		l[i] = (m + s) * inv
@@ -29,15 +46,15 @@ func msStereo(l, r []float64) {
 // 位置。MS 只作用于 intensity 界限以下的带与非法位置带。intensity 带不做 MS,
 // 也就不乘 MS 的 1/√2。本实现的 1/√2 只在 msStereo 中施加,不做 MS 的带无需补偿。
 // transmitted 为 0 说明右声道的 scalefactor 出错被置零,没有 intensity 位置可用,
-// 所以各带都按界限以下处理。
-func processStereo(h *frameHeader, giR *granuleInfo, bm *bandMap, scfRight []int, transmitted int, l, r *[576]float64) {
+// 所以各带都按界限以下处理。两个声道中序号不小于 nz 的谱线全为零,处理之后仍然如此。
+func processStereo(h *frameHeader, giR *granuleInfo, bm *bandMap, scfRight []int, transmitted, nz int, l, r *[576]float64) {
 	if h.channelMode != modeJointStereo {
 		return
 	}
 	ms := h.modeExt&2 != 0
 	if h.modeExt&1 == 0 {
 		if ms {
-			msStereo(l[:], r[:])
+			msStereo(l[:nz], r[:nz])
 		}
 		return
 	}
@@ -102,9 +119,9 @@ func processStereo(h *frameHeader, giR *granuleInfo, bm *bandMap, scfRight []int
 		}
 		var kl, kr float64
 		if h.version == mpeg1 {
-			kl, kr = intensityPan(ipos)
+			kl, kr = intensityPans[ipos][0], intensityPans[ipos][1]
 		} else {
-			kl, kr = 1, math.Pow(2, -float64(((ipos+1)>>1)<<(giR.scalefacCompress&1))/4)
+			kl, kr = 1, intensityLSF[((ipos+1)>>1)<<(giR.scalefacCompress&1)]
 			if ipos&1 != 0 {
 				kl, kr = kr, 1
 			}

@@ -34,7 +34,7 @@ for {
 }
 ```
 
-`NewDecoder` reads from any `io.Reader` and never seeks. `ReadPCM` writes interleaved `float64` samples at full scale 1.0 and returns the number of sample frames it wrote. Samples are not clipped and may exceed ±1. `SampleRate` and `Channels` report the stream's own sample rate and channel count, because gl3d does not resample or remix.
+`NewDecoder` reads from any `io.Reader` and never seeks. `ReadPCM` writes interleaved `float64` samples at full scale 1.0 and returns the number of sample frames it wrote. Samples are not clipped and may exceed ±1. The part of the buffer after the delivered sample frames may be overwritten. `SampleRate` and `Channels` report the stream's own sample rate and channel count, because gl3d does not resample or remix.
 
 ## Input and decoding modes
 

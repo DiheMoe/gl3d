@@ -1,6 +1,9 @@
 package gl3d
 
-import "testing"
+import (
+	"math/rand"
+	"testing"
+)
 
 func mkHeader(versionBits, layerBits, prot, bitrateIdx, srIdx, padding, chanMode, modeExt, emphasis int) [4]byte {
 	return [4]byte{
@@ -130,6 +133,32 @@ func TestLayerFrameSize(t *testing.T) {
 	} {
 		if got := layerFrameSize(tc.b); got != tc.want {
 			t.Errorf("%s: %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// 查表的 crc16Update 与逐位计算的定义一致:CRC-16,多项式 0x8005,不反射。
+func TestCRC16MatchesBitwiseDefinition(t *testing.T) {
+	bitwise := func(crc uint16, data []byte) uint16 {
+		for _, b := range data {
+			crc ^= uint16(b) << 8
+			for i := 0; i < 8; i++ {
+				if crc&0x8000 != 0 {
+					crc = crc<<1 ^ 0x8005
+				} else {
+					crc <<= 1
+				}
+			}
+		}
+		return crc
+	}
+	rng := rand.New(rand.NewSource(9))
+	for trial := 0; trial < 200; trial++ {
+		data := make([]byte, rng.Intn(40))
+		rng.Read(data)
+		init := uint16(rng.Intn(1 << 16))
+		if got, want := crc16Update(init, data), bitwise(init, data); got != want {
+			t.Fatalf("crc16Update(%#04x, %x) = %#04x, want %#04x", init, data, got, want)
 		}
 	}
 }

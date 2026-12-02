@@ -34,7 +34,7 @@ for {
 }
 ```
 
-`NewDecoder` 从任意 `io.Reader` 顺序读取，不做 seek。`ReadPCM` 写入满刻度为 1.0 的交错 `float64` 样本，返回写入的采样帧数。样本不做限幅，可能超出 ±1。`SampleRate` 和 `Channels` 报告流本身的采样率与声道数，因为 gl3d 不做重采样，也不做声道混音。
+`NewDecoder` 从任意 `io.Reader` 顺序读取，不做 seek。`ReadPCM` 写入满刻度为 1.0 的交错 `float64` 样本，返回写入的采样帧数。样本不做限幅，可能超出 ±1。缓冲中已交付的采样帧之后的部分可能被改写。`SampleRate` 和 `Channels` 报告流本身的采样率与声道数，因为 gl3d 不做重采样，也不做声道混音。
 
 ## 输入与解码模式
 

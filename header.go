@@ -206,7 +206,15 @@ func crc16(data []byte) uint16 { return crc16Update(0xFFFF, data) }
 // crc16Update 在已有校验值上继续累积 data。CRC 覆盖范围不连续,须分段计算。
 func crc16Update(crc uint16, data []byte) uint16 {
 	for _, b := range data {
-		crc ^= uint16(b) << 8
+		crc = crc<<8 ^ crc16Table[uint8(crc>>8)^b]
+	}
+	return crc
+}
+
+// crc16Table[v] 是校验值高字节为 v、低字节为 0 时移入 8 个零位之后的值。
+var crc16Table = func() (t [256]uint16) {
+	for v := range t {
+		crc := uint16(v) << 8
 		for i := 0; i < 8; i++ {
 			if crc&0x8000 != 0 {
 				crc = crc<<1 ^ 0x8005
@@ -214,6 +222,7 @@ func crc16Update(crc uint16, data []byte) uint16 {
 				crc <<= 1
 			}
 		}
+		t[v] = crc
 	}
-	return crc
-}
+	return t
+}()
