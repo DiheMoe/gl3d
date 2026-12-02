@@ -1,0 +1,83 @@
+name: fuzz
+
+# 每天给每个 fuzz 目标跑一段时间。每次推送时 test.yml 只跑 30 秒,这里接着前几天积累的语料
+# 往下跑。发现的崩溃输入作为 artifact 上传,不提交进仓库,回归由单元测试覆盖。
+on:
+  schedule:
+    # UTC 19:17,北京时间 03:17。避开整点,因为整点排队的定时任务最多,常被推迟
+    - cron: "17 19 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzztime:
+        description: 每个目标跑多久
+        type: choice
+        options: [10m, 30m, 60m, 90m]
+        default: 10m
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    # 最长的手动时长 90 分钟,加上编译与种子用例的时间
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [FuzzParseTags, FuzzFrameData, FuzzStream, FuzzSeek]
+    env:
+      FUZZTIME: ${{ inputs.fuzztime || '10m' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # 不用 setup-go 自带的缓存,因为它缓存整个 GOCACHE,会和下面单独保存的语料混在一起
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      # go test -fuzz 把生成的语料放在 GOCACHE/fuzz/<包路径>/<目标名> 下
+      - name: Locate the generated corpus
+        id: corpus
+        run: echo "dir=$(go env GOCACHE)/fuzz/github.com/DiheMoe/gl3d/${{ matrix.target }}" >> "$GITHUB_OUTPUT"
+
+      # 缓存不能覆盖,所以每次用新的键保存,恢复时按前缀取最近的一份。缓存 7 天没被访问
+      # 就会被删除,所以要每天跑,每周跑一次可能每次都从头开始。类型对不上的旧条目 Go 会
+      # 跳过,改了 fuzz 函数的参数也不用清缓存
+      - name: Restore the corpus
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.corpus.outputs.dir }}
+          key: fuzz-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-${{ matrix.target }}-
+
+      - name: Corpus size before
+        run: ls "${{ steps.corpus.outputs.dir }}" 2>/dev/null | wc -l
+
+      - name: Fuzz
+        run: go test -run='^$' -fuzz='^${{ matrix.target }}$' -fuzztime="$FUZZTIME" .
+
+      - name: Corpus size after
+        if: ${{ !cancelled() }}
+        run: ls "${{ steps.corpus.outputs.dir }}" 2>/dev/null | wc -l
+
+      # 发现崩溃时语料照样保存,积累的覆盖不丢
+      - name: Save the corpus
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.corpus.outputs.dir }}
+          key: fuzz-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # 崩溃输入写在 testdata/fuzz/<目标名> 下。下载后放回同一位置,
+      # 用 go test -run=<目标名>/<文件名> 复现。没有文件说明失败与输入无关
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crashers-${{ matrix.target }}
+          path: testdata/fuzz/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 30
