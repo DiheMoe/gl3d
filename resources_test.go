@@ -301,3 +301,59 @@ func TestConcurrentDecodersMatchSerial(t *testing.T) {
 		t.Fatal(fmt.Sprintf("goroutines: %d before, %d after concurrent decoding", before, after))
 	}
 }
+
+// 打开一个解码器只分配解码器本身、输入缓冲与 bit reservoir 三块内存,共不到 76 KB。
+// 首帧的 Xing/Info、LAME 与 VBRI 信息不另外分配。
+func TestNewDecoderAllocations(t *testing.T) {
+	for _, name := range []string{"sine440-stereo-44k1-cbr192.mp3", "sine440-stereo-44k1-cbr192-shine.mp3", "sine330-stereo-22k05-cbr64.mp3"} {
+		data := readCorpus(t, name)
+		open := func() {
+			if _, err := NewDecoder(context.Background(), bytes.NewReader(data)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// 第 4 次分配是测试里的 bytes.NewReader
+		if allocs := testing.AllocsPerRun(50, open); allocs > 4 {
+			t.Errorf("%s: NewDecoder allocated %v times, want at most 3", name, allocs)
+		}
+		before := heapAllocated()
+		for range 10 {
+			open()
+		}
+		if per := (heapAllocated() - before) / 10; per > 76<<10 {
+			t.Errorf("%s: NewDecoder allocated %d bytes, want at most 76 KiB", name, per)
+		}
+	}
+}
+
+// 输入实现了 io.Seeker 时,顺序解码同时记下定位用的索引,稳态下也不分配,因为索引的
+// 数组在解码器里。输出缓冲不足一帧、样本经过内部队列时,队列只分配一次。
+func TestSequentialDecodingOfSeekableInputDoesNotAllocate(t *testing.T) {
+	shine := readCorpus(t, "sine440-stereo-44k1-cbr192-shine.mp3")
+	data := bytes.Repeat(shine, 20) // 首帧不回指 reservoir,首尾相接仍是合法的流
+	for _, bufLen := range []int{2 * 1152, 2 * 100} {
+		ctx := context.Background()
+		d, err := NewDecoder(ctx, bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]float64, bufLen)
+		read := func() {
+			if _, err := d.ReadPCM(ctx, buf); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range 30 {
+			read()
+		}
+		if allocs := testing.AllocsPerRun(300, read); allocs != 0 {
+			t.Fatalf("buffer of %d values: %v allocations per ReadPCM, want 0", bufLen, allocs)
+		}
+		if d.fr.nIndex < 2 {
+			t.Fatalf("buffer of %d values: sequential decoding recorded %d index points", bufLen, d.fr.nIndex)
+		}
+		if c := cap(d.pcm); c > 2*1152 {
+			t.Fatalf("buffer of %d values: PCM queue holds %d values, want at most one frame (2304)", bufLen, c)
+		}
+	}
+}

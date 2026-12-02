@@ -195,6 +195,7 @@ func (r *refHybrid) block(spec *[576]float64, blockType, nLong int, bm *bandMap)
 func TestIMDCTBlockMatchesReference(t *testing.T) {
 	rng := rand.New(rand.NewSource(8))
 	var st channelState
+	var reorder [576]float64 // 短块重排暂存
 	var ref refHybrid
 	var out [576]float64
 	for i := range out {
@@ -228,7 +229,7 @@ func TestIMDCTBlockMatchesReference(t *testing.T) {
 			nz = top + rng.Intn(577-top)
 		}
 		want := ref.block(&spec, blockType, nLong, bm)
-		st.imdctBlock(&spec, nz, blockType, nLong, bm, &out)
+		st.imdctBlock(&spec, nz, blockType, nLong, bm, &reorder, &out)
 		for i := range out {
 			if math.Abs(out[i]-want[i]) > 1e-12 {
 				t.Fatalf("granule %d (block type %d, long subbands %d, %d lines): slot %d subband %d = %.17g, want %.17g",
@@ -241,14 +242,15 @@ func TestIMDCTBlockMatchesReference(t *testing.T) {
 func TestOverlapAddLongBlocks(t *testing.T) {
 	// 两个连续长块:第一块尾部进入 overlap,第二块输出含重叠和
 	var st channelState
+	var reorder [576]float64 // 短块重排暂存
 	var spec [576]float64
 	for i := range spec {
 		spec[i] = 0.01
 	}
 	var out1, out2 [576]float64
 	s1, s2 := spec, spec // imdctBlock 就地抗混叠,每次传入同一输入的副本
-	st.imdctBlock(&s1, 576, 0, 0, nil, &out1)
-	st.imdctBlock(&s2, 576, 0, 0, nil, &out2)
+	st.imdctBlock(&s1, 576, 0, 0, nil, &reorder, &out1)
+	st.imdctBlock(&s2, 576, 0, 0, nil, &reorder, &out2)
 	// 同一输入的第二块输出应不同于第一块(重叠相加生效),且都不为零
 	nonzero1, nonzero2 := 0.0, 0.0
 	for i := range out1 {
@@ -266,12 +268,13 @@ func TestOverlapAddLongBlocks(t *testing.T) {
 func TestShortBlockLayout(t *testing.T) {
 	// 短块:窗口 0 的冲激应在 6..17 出现正弦形输出,0..5 与 30..35 为 0
 	var st channelState
+	var reorder [576]float64 // 短块重排暂存
 	var spec [576]float64
 	// MPEG-1 44100 短块 sfb 带 0 宽度 4/窗,子带 0 覆盖窗口频率 0..5
 	// 在带交错布局中,带 0 窗口 0 的 4 个值位于 spec[0..3]
 	spec[0] = 1
 	var out [576]float64
-	st.imdctBlock(&spec, 576, 2, 0, bandMapFor(mpeg1, 0, shapeShort), &out)
+	st.imdctBlock(&spec, 576, 2, 0, bandMapFor(mpeg1, 0, shapeShort), &reorder, &out)
 	// 子带 0、窗口 0:12 点 IMDCT 在 x=[1,0,0,0,0,0] 时为 cos(π/24(2i+7)),加短窗,
 	// 落在帧偏移 6..17。子带 0 的第 j 个时隙在 out[32j]
 	for i := 0; i < 6; i++ {

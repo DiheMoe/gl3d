@@ -102,7 +102,7 @@ func fuzzDecode(t *testing.T, r io.Reader, bufFrames int, opts ...Option) fuzzRe
 const fuzzInputDeadline = 10 * time.Second
 
 // fuzzAllocBudget 是单个 fuzz 输入允许的堆分配总量。一个解码器实例构造时约
-// 分配 200 KB,稳态解码不分配。预算留出量级余量,超出即视为失控分配,并作为
+// 分配 70 KB,稳态解码不分配。预算留出量级余量,超出即视为失控分配,并作为
 // 可复现的 crasher 保存。
 const fuzzAllocBudget = 16 << 20
 

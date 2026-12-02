@@ -1,9 +1,9 @@
 package gl3d
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
-	"strings"
 )
 
 // ID3v2、Xing/Info、LAME 扩展与 VBRI 标签解析。所有多字节字段大端。
@@ -60,68 +60,42 @@ func id3v2HeaderFlaw(b [10]byte) error {
 	return nil
 }
 
+// xingInfo 是 Xing/Info 头里解码用得到的部分。其余字段(字节数、TOC、质量)只跳过。
 type xingInfo struct {
-	kind    string // "Xing"=VBR/ABR,"Info"=CBR。统一小写存储
-	frames  *uint32
-	bytes   *uint32
-	toc     bool
-	quality *uint32
+	frames    uint32
+	hasFrames bool // flags 声明了帧数字段
 }
 
 // parseXing 从 magic 开始解析 Xing/Info 头。flags 低 4 位依次标记
 // frames/bytes/TOC(100 字节)/quality 是否存在,存在的字段按此顺序紧随。
 // 返回的 lameOff 是其后 LAME 扩展的起始偏移。
-func parseXing(b []byte) (x *xingInfo, lameOff int, err error) {
+func parseXing(b []byte) (x xingInfo, lameOff int, err error) {
 	if len(b) < 8 {
-		return nil, 0, fmt.Errorf("truncated Xing header")
+		return xingInfo{}, 0, fmt.Errorf("truncated Xing header")
 	}
-	x = &xingInfo{kind: strings.ToLower(string(b[:4]))}
 	flags := binary.BigEndian.Uint32(b[4:8])
 	p := 8
-	take := func(n int) ([]byte, error) {
-		if len(b) < p+n {
-			return nil, fmt.Errorf("truncated Xing field at offset %d", p)
-		}
-		s := b[p : p+n]
-		p += n
-		return s, nil
-	}
 	if flags&1 != 0 {
-		f, err := take(4)
-		if err != nil {
-			return nil, 0, err
+		if len(b) < p+4 {
+			return xingInfo{}, 0, fmt.Errorf("truncated Xing field at offset %d", p)
 		}
-		v := binary.BigEndian.Uint32(f)
-		x.frames = &v
+		x.frames, x.hasFrames = binary.BigEndian.Uint32(b[p:]), true
+		p += 4
 	}
-	if flags&2 != 0 {
-		f, err := take(4)
-		if err != nil {
-			return nil, 0, err
+	// 字节数、TOC、质量依次是 4、100、4 字节
+	for i, n := range [3]int{4, 100, 4} {
+		if flags&(2<<i) != 0 {
+			if len(b) < p+n {
+				return xingInfo{}, 0, fmt.Errorf("truncated Xing field at offset %d", p)
+			}
+			p += n
 		}
-		v := binary.BigEndian.Uint32(f)
-		x.bytes = &v
-	}
-	if flags&4 != 0 {
-		if _, err := take(100); err != nil {
-			return nil, 0, err
-		}
-		x.toc = true
-	}
-	if flags&8 != 0 {
-		f, err := take(4)
-		if err != nil {
-			return nil, 0, err
-		}
-		v := binary.BigEndian.Uint32(f)
-		x.quality = &v
 	}
 	return x, p, nil
 }
 
+// lameTag 是 LAME 扩展里解码用得到的部分:编码器延迟与尾部填充。
 type lameTag struct {
-	encoder    string
-	vbrMethod  int
 	encDelay   int
 	encPadding int
 }
@@ -129,23 +103,21 @@ type lameTag struct {
 // parseLAMETag 读取 Xing/Info 字段区之后的 36 字节 LAME 扩展标签。不足
 // 36 字节、编码器字段为空或格式不合法时返回 ok=false,视为无 LAME 标签。
 // 兼容写入相同扩展布局的编码器名称。NUL 只能作为字段末尾的填充。
-func parseLAMETag(b []byte) (l *lameTag, ok bool) {
+func parseLAMETag(b []byte) (l lameTag, ok bool) {
 	if len(b) < 36 {
-		return nil, false
+		return lameTag{}, false
 	}
-	encoder := strings.TrimRight(string(b[:9]), "\x00")
-	if strings.TrimSpace(encoder) == "" {
-		return nil, false
+	encoder := bytes.TrimRight(b[:9], "\x00")
+	if len(bytes.TrimSpace(encoder)) == 0 {
+		return lameTag{}, false
 	}
 	for _, c := range encoder {
 		if c < 32 || c > 126 {
-			return nil, false
+			return lameTag{}, false
 		}
 	}
 	// enc_delay 与 enc_padding 各 12 bit,按 [d8][d4p4][p8] 紧凑存放
-	return &lameTag{
-		encoder:    encoder,
-		vbrMethod:  int(b[9] & 0x0F),
+	return lameTag{
 		encDelay:   int(b[21])<<4 | int(b[22])>>4,
 		encPadding: int(b[22]&0x0F)<<8 | int(b[23]),
 	}, true
@@ -194,11 +166,11 @@ type vbriInfo struct {
 
 // parseVBRI 从 magic 开始解析 VBRI 头。固定部分 26 字节,只取 bytes/frames
 // 供时长与帧数核对,TOC 与 delay 字段不使用。
-func parseVBRI(b []byte) (*vbriInfo, error) {
+func parseVBRI(b []byte) (vbriInfo, error) {
 	if len(b) < 26 {
-		return nil, fmt.Errorf("truncated VBRI header")
+		return vbriInfo{}, fmt.Errorf("truncated VBRI header")
 	}
-	return &vbriInfo{
+	return vbriInfo{
 		bytes:  binary.BigEndian.Uint32(b[10:]),
 		frames: binary.BigEndian.Uint32(b[14:]),
 	}, nil

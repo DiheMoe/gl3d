@@ -19,32 +19,70 @@ type indexPoint struct {
 	header   [4]byte // f.headerBytes,也就是流的格式
 }
 
-// maxIndexPoints 是索引点数的上限。记满后去掉一半、间隔加倍,所以索引的内存有界,
-// 定位时至多多分帧一个间隔的帧。
-const maxIndexPoints = 1024
+// maxIndexPoints 是索引点数的上限。记满后去掉一半、间隔加倍,所以索引固定占 7.5 KB。
+// 定位时从不晚于目标的最近一个点开始分帧,多分帧的不超过一个间隔。只分帧不解码时每帧
+// 约 0.1 µs。1 小时的流间隔至多 1024 帧,128 kbps 下多读约 0.4 MB、多花约 0.1 ms。
+// 取 192 而不是 256,是为了让 Decoder 不超过 56 KB。超过 32 KB 的对象按 8 KB 的页分配,
+// 256 个点会让它多占一页。
+const maxIndexPoints = 192
 
-// recordIndex 在交出 buf 起点处的帧之前按间隔记一个索引点。定位回来重新读到已经记过的
-// 帧时不重复记。
+// minIndexSpacing 是索引点最初的间隔,以采样计。它是 LSF 一帧的采样数,所以开始时每帧
+// 都记。
+const minIndexSpacing = 576
+
+// recordIndex 在交出 buf 起点处的帧之前记下它的索引点。源没有实现 io.Seeker 时用不上
+// 索引,不记。一个点与它在有序位置上的前后两个点都至少相隔 indexSpacing 个采样才插入,
+// 所以定位回来重新读到的帧不会重复记,以前没有记过的区段会补上。间隔按采样而不按帧数
+// 量,因为解码器丢弃的帧会让 f.frames 回退,同一个位置先后两遍的帧数可能不同。
 func (f *framer) recordIndex() {
 	if !f.s.maySeek() {
 		return
 	}
-	if n := len(f.index); n > 0 && f.samples <= f.index[n-1].sample {
+	p := indexPoint{sample: f.samples, off: f.s.tell(), frames: f.frames, tagBytes: f.tagBytes, header: f.headerBytes}
+	i, ok := f.indexSlot(p.sample)
+	if !ok {
 		return
 	}
-	if f.indexed++; f.indexed < f.indexStride && len(f.index) > 0 {
-		return
-	}
-	f.indexed = 0
-	if len(f.index) == maxIndexPoints {
-		for i := 0; i < maxIndexPoints/2; i++ {
-			f.index[i] = f.index[2*i]
+	if f.nIndex == maxIndexPoints {
+		// 去掉一半,第一个点(流的开头)留下
+		for k := 0; k < maxIndexPoints/2; k++ {
+			f.index[k] = f.index[2*k]
 		}
-		f.index = f.index[:maxIndexPoints/2]
-		f.indexStride *= 2
-		// 刚记下的最后一个点是奇数位的,被去掉了。这一帧离上一个留下的点正好一个新间隔
+		f.nIndex = maxIndexPoints / 2
+		f.indexSpacing *= 2
+		if i, ok = f.indexSlot(p.sample); !ok {
+			return
+		}
 	}
-	f.index = append(f.index, indexPoint{sample: f.samples, off: f.s.tell(), frames: f.frames, tagBytes: f.tagBytes, header: f.headerBytes})
+	copy(f.index[i+1:f.nIndex+1], f.index[i:f.nIndex])
+	f.index[i] = p
+	f.nIndex++
+}
+
+// indexSlot 返回采样序号 sample 在有序索引里的插入位置。它离前一个点或后一个点不到
+// indexSpacing 个采样时 ok 为假。
+func (f *framer) indexSlot(sample int64) (int, bool) {
+	at := f.indexBefore(sample) + 1
+	if at > 0 && sample-f.index[at-1].sample < f.indexSpacing {
+		return at, false
+	}
+	if at < f.nIndex && f.index[at].sample-sample < f.indexSpacing {
+		return at, false
+	}
+	return at, true
+}
+
+// indexBefore 返回不晚于采样序号 t 的最后一个索引点的下标,没有时返回 -1。
+func (f *framer) indexBefore(t int64) int {
+	at := -1
+	for lo, hi := 0, f.nIndex; lo < hi; {
+		if mid := (lo + hi) / 2; f.index[mid].sample <= t {
+			at, lo = mid, mid+1
+		} else {
+			hi = mid
+		}
+	}
+	return at
 }
 
 // unread 撤回刚交出、还没有解码的帧 af,下一次 next 重新交出它。
@@ -60,7 +98,6 @@ func (f *framer) unread(af audioFrame) {
 type framerMark struct {
 	off                       int64
 	frames, samples, tagBytes int64
-	indexed                   int64
 	header                    frameHeader
 	headerBytes               [4]byte
 	gap, unconfirmed          bool
@@ -71,7 +108,7 @@ type framerMark struct {
 func (f *framer) mark() framerMark {
 	return framerMark{
 		off: f.s.tell() + int64(f.pending), frames: f.frames, samples: f.samples, tagBytes: f.tagBytes,
-		indexed: f.indexed, header: f.header, headerBytes: f.headerBytes, gap: f.gap, unconfirmed: f.unconfirmed, rep: f.rep,
+		header: f.header, headerBytes: f.headerBytes, gap: f.gap, unconfirmed: f.unconfirmed, rep: f.rep,
 	}
 }
 
@@ -81,7 +118,7 @@ func (f *framer) reset(m framerMark) error {
 		return err
 	}
 	f.pending = 0
-	f.frames, f.samples, f.tagBytes, f.indexed = m.frames, m.samples, m.tagBytes, m.indexed
+	f.frames, f.samples, f.tagBytes = m.frames, m.samples, m.tagBytes
 	f.header, f.headerBytes, f.gap, f.unconfirmed, f.rep = m.header, m.headerBytes, m.gap, m.unconfirmed, m.rep
 	return nil
 }
@@ -90,15 +127,7 @@ func (f *framer) reset(m framerMark) error {
 // 结尾之后时返回 errEndOfAudio,这时 f.samples 是流的总采样数。t 在当前位置之前而源
 // 不能回退时返回 ErrNotSeekable,状态不变。
 func (f *framer) seekSample(ctx context.Context, t int64) (audioFrame, error) {
-	// 不晚于 t 的最后一个索引点
-	at := -1
-	for lo, hi := 0, len(f.index); lo < hi; {
-		if mid := (lo + hi) / 2; f.index[mid].sample <= t {
-			at, lo = mid, mid+1
-		} else {
-			hi = mid
-		}
-	}
+	at := f.indexBefore(t)
 	switch {
 	case at >= 0 && (t < f.samples || f.index[at].sample > f.samples):
 		// 往回必须从索引点开始。往前时索引点比当前位置更靠近 t 才用它,省去中间的读取
@@ -111,7 +140,6 @@ func (f *framer) seekSample(ctx context.Context, t int64) (audioFrame, error) {
 		// 索引点的帧头当初解析成功过,流的 free format 帧长也没有变
 		f.header, _ = f.parseHeader(p.header)
 		f.headerBytes = p.header
-		f.indexed = 0
 		f.gap, f.unconfirmed = true, false
 	case t < f.samples:
 		return audioFrame{}, ErrNotSeekable

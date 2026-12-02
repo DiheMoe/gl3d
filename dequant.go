@@ -49,15 +49,12 @@ func srSfbRow(v mpegVersion, srIdx int) int {
 	return r
 }
 
-// bandMap 是 granule 的谱线到 scalefactor 带/窗口/区域的映射。
+// bandMap 是 granule 的 scalefactor 带布局。谱线属于哪个带由 sfbStart 给出。
 type bandMap struct {
-	scfIdx   [576]int // 谱线 → scalefactor 下标
-	window   [576]uint8
-	short    [576]bool // 谱线属短块部分(subblock_gain 适用)
-	sfbStart []int     // 每个 scf 带的起始谱线(用于 region 边界)
-	scfLen   int       // 有效 scf 数(含末尾零哨兵)
-	long     bool      // 纯长块(preflag 的 pretab 适用)
-	bandWin  [40]int8  // 每个 scf 带的短块窗口号,长块带为 -1(subblock_gain 选择)
+	sfbStart []int    // 每个 scf 带的起始谱线,末尾多一项 576
+	scfLen   int      // 有效 scf 数(含末尾零哨兵)
+	long     bool     // 纯长块(preflag 的 pretab 适用)
+	bandWin  [40]int8 // 每个 scf 带的短块窗口号,长块带为 -1(subblock_gain 选择)
 
 	// shortBands 描述短块区各 sfb 带的重排参数(带交错布局 → 子带主序)。
 	shortBands []shortBandInfo
@@ -100,7 +97,7 @@ func mixedWidths(row, nLong int) []uint8 {
 
 // buildBandMap 从带宽表构建映射。nLong+nShort 为有效带数。短块部分按窗口交错。
 func buildBandMap(widths []uint8, nLong, nShort int, long bool) *bandMap {
-	bm := &bandMap{scfLen: nLong + nShort}
+	bm := &bandMap{scfLen: nLong + nShort, sfbStart: make([]int, 0, nLong+nShort+1)}
 	pos := 0
 	band := 0
 	addBand := func(w int, win uint8, isShort bool) {
@@ -108,13 +105,8 @@ func buildBandMap(widths []uint8, nLong, nShort int, long bool) *bandMap {
 		if isShort {
 			bm.bandWin[band] = int8(win)
 		}
-		for k := 0; k < w && pos < 576; k++ {
-			bm.scfIdx[pos] = band
-			bm.window[pos] = win
-			bm.short[pos] = isShort
-			pos++
-		}
-		bm.sfbStart = append(bm.sfbStart, pos-w)
+		bm.sfbStart = append(bm.sfbStart, pos)
+		pos += w
 		band++
 	}
 	for i := 0; i < nLong; i++ {
@@ -127,6 +119,7 @@ func buildBandMap(widths []uint8, nLong, nShort int, long bool) *bandMap {
 		posA += int(widths[i])
 	}
 	fb := 0
+	bm.shortBands = make([]shortBandInfo, 0, nShort/3)
 	for b := 0; b*3 < nShort; b++ {
 		wb := int(widths[nLong+b*3])
 		bm.shortBands = append(bm.shortBands, shortBandInfo{posA: posA, width: wb, freqBase: fb})
@@ -136,9 +129,8 @@ func buildBandMap(widths []uint8, nLong, nShort int, long bool) *bandMap {
 			addBand(int(widths[nLong+b*3+w]), uint8(w), true)
 		}
 	}
-	for pos < 576 {
-		bm.scfIdx[pos] = bm.scfLen - 1 // 尾部归入哨兵带
-		pos++
+	if pos != 576 {
+		panic("gl3d: internal: scalefactor band widths do not add up to 576")
 	}
 	bm.sfbStart = append(bm.sfbStart, 576)
 	bm.long = long

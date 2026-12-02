@@ -225,11 +225,10 @@ func antialias(spec *[576]float64, n int) {
 	}
 }
 
-// channelState 是单声道的 IMDCT 重叠状态与短块重排缓冲。
+// channelState 是单声道的 IMDCT 重叠状态。
 type channelState struct {
 	overlap [32][18]float64 // 奇数子带的奇数点带着频谱反相的负号
 	live    int             // overlap 中序号不小于 live 的子带全为零
-	reorder [576]float64
 }
 
 // reorderShortPart 把短块区域的谱线从带交错布局([带][窗][频])重排为频主序
@@ -257,15 +256,17 @@ func reorderShortPart(dst, src *[576]float64, bm *bandMap) {
 // shortBands[0])。8 kHz 混合块的长块区有 72 条谱线,其中子带 2、3 的 36 条
 // 不重排,直接由 12 点 IMDCT 读取,与 FFmpeg、mpg123 相同。
 //
+// reorder 是短块重排用的暂存,调用之间不保留内容,所以两个声道可以共用一个。
+//
 // 谱线全为零的子带不做变换。它的 IMDCT 为零,输出就是上一块留下的重叠部分。连重叠
 // 部分也为零的子带,输出直接置零。
-func (st *channelState) imdctBlock(spec *[576]float64, nz int, blockType int, nLongSubbands int, bm *bandMap, out *[576]float64) {
+func (st *channelState) imdctBlock(spec *[576]float64, nz int, blockType int, nLongSubbands int, bm *bandMap, reorder, out *[576]float64) {
 	work := spec
 	aa := 31
 	if blockType == 2 {
-		clear(st.reorder[:])
-		reorderShortPart(&st.reorder, spec, bm)
-		work = &st.reorder
+		clear(reorder[:])
+		reorderShortPart(reorder, spec, bm)
+		work = reorder
 		aa = nLongSubbands - 1 // 含短块的 granule 只在长块子带之间做抗混叠,纯短块不做
 		nz = 576               // 重排改变了谱线的位置,从头找
 	}

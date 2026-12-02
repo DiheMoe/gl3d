@@ -8,17 +8,23 @@ import (
 // Decoder 从顺序字节流解码 MPEG Layer III 音频。同一实例只能由单个调用链
 // 顺序使用,不是并发安全的。多个实例之间不共享可变状态,可以并发解码。
 type Decoder struct {
-	fr     *framer
+	cfg    config
+	fr     framer
 	header frameHeader // 流当前的格式。首帧确定,跟随格式变化或定位时更新
 
-	xing *xingInfo
-	vbri *vbriInfo
-	lame *lameTag
+	// 首帧里的 Xing/Info、VBRI 与 LAME 信息,has 开头的字段为假时不存在或不采用
+	xing    xingInfo
+	hasXing bool
+	vbri    vbriInfo
+	hasVBRI bool
+	lame    lameTag
+	hasLAME bool
 
-	rsv     *reservoir
+	rsv     reservoir
 	chState [2]channelState
 	synthSt [2]synthState
 	td      [576]float64 // IMDCT 输出暂存,按时隙排列,两声道复用
+	reorder [576]float64 // 短块重排暂存,两声道复用
 	si      sideInfo
 	spec    [2]granuleSpectrum
 	prevScf [2][40]int // MPEG-1 granule 0 的 scalefactor,供 scfsi 复用
@@ -72,21 +78,25 @@ func (d *Decoder) Channels() int { return d.header.channels() }
 // 默认是宽松模式。宽松模式下,可以容忍的异常结构跳过并记入 Report,
 // 不终止解码。Strict 选择严格模式。
 func NewDecoder(ctx context.Context, r io.Reader, opts ...Option) (*Decoder, error) {
-	cfg := config{}
+	// 选项写进已经分配的 Decoder。写进局部变量的话,它的地址传给了选项函数,会多一次堆分配
+	d := &Decoder{total: -1}
 	for _, o := range opts {
 		if o != nil {
-			o(&cfg)
+			o(&d.cfg)
 		}
 	}
-	fr := newFramer(r, cfg.strict, cfg.follow)
-	info, err := fr.open(ctx)
+	d.fr = newFramer(r, d.cfg.strict, d.cfg.follow)
+	info, err := d.fr.open(ctx)
 	if err != nil {
 		return nil, err
 	}
-	d := &Decoder{fr: fr, header: info.header, xing: info.xing, vbri: info.vbri, lame: info.lame, total: -1}
+	d.header = info.header
+	d.xing, d.hasXing = info.xing, info.hasXing
+	d.vbri, d.hasVBRI = info.vbri, info.hasVBRI
+	d.lame, d.hasLAME = info.lame, info.hasLAME
 	d.firstSamplesPerFrame = d.header.samplesPerFrame
 	d.rsv = newReservoir(reservoirSize(d.header.version))
-	if d.lame != nil {
+	if d.hasLAME {
 		d.trimming = true
 		d.headTrim = int64(d.lame.encDelay + decoderDelay)
 		// 尾裁位置由声明的帧数决定,与实际解出多少帧无关。没有声明时不做尾裁
@@ -114,9 +124,9 @@ func reservoirSize(v mpegVersion) int {
 // declaredFrames 返回 Xing 或 VBRI 声明的音频帧数。没有声明或声明为 0(未知)时返回 -1。
 func (d *Decoder) declaredFrames() int64 {
 	switch {
-	case d.xing != nil && d.xing.frames != nil && *d.xing.frames != 0:
-		return int64(*d.xing.frames)
-	case d.vbri != nil && d.vbri.frames != 0:
+	case d.hasXing && d.xing.hasFrames && d.xing.frames != 0:
+		return int64(d.xing.frames)
+	case d.hasVBRI && d.vbri.frames != 0:
 		return int64(d.vbri.frames)
 	}
 	return -1

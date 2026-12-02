@@ -58,10 +58,10 @@ func TestNewDecoderCorpusGolden(t *testing.T) {
 		if d.SampleRate() != 44100 || d.Channels() != 2 {
 			t.Fatalf("rate=%d ch=%d", d.SampleRate(), d.Channels())
 		}
-		if d.xing == nil || d.xing.frames == nil || *d.xing.frames != 193 {
+		if !d.hasXing || !d.xing.hasFrames || d.xing.frames != 193 {
 			t.Fatalf("xing: %+v", d.xing)
 		}
-		if d.lame == nil || d.lame.encDelay != 576 || d.lame.encPadding != 1260 {
+		if !d.hasLAME || d.lame.encDelay != 576 || d.lame.encPadding != 1260 {
 			t.Fatalf("lame: %+v", d.lame)
 		}
 		if d.header.version != mpeg1 {
@@ -73,8 +73,8 @@ func TestNewDecoderCorpusGolden(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if d.SampleRate() != 44100 || d.Channels() != 2 || d.xing != nil || d.lame != nil {
-			t.Fatalf("rate=%d ch=%d xing=%+v lame=%+v", d.SampleRate(), d.Channels(), d.xing, d.lame)
+		if d.SampleRate() != 44100 || d.Channels() != 2 || d.hasXing || d.hasLAME {
+			t.Fatalf("rate=%d ch=%d xing=%v lame=%v", d.SampleRate(), d.Channels(), d.hasXing, d.hasLAME)
 		}
 	})
 	t.Run("mpeg2.5 mono", func(t *testing.T) {
@@ -85,7 +85,7 @@ func TestNewDecoderCorpusGolden(t *testing.T) {
 		if d.SampleRate() != 11025 || d.Channels() != 1 || d.header.version != mpeg25 {
 			t.Fatalf("rate=%d ch=%d v=%v", d.SampleRate(), d.Channels(), d.header.version)
 		}
-		if d.xing == nil || *d.xing.frames != 98 {
+		if !d.hasXing || !d.xing.hasFrames || d.xing.frames != 98 {
 			t.Fatalf("xing: %+v", d.xing)
 		}
 	})

@@ -6,10 +6,20 @@ import (
 	"io"
 )
 
-// streamBufSize 是输入缓冲上限,与同步搜索预算一致。正常解码路径只需容纳
-// 一个最大帧(表内码率不超过 1441 B,free format 不超过 4097 B)加确认下一帧同步位的
-// 4 B。
-const streamBufSize = 64 << 10
+// streamBufSize 是输入缓冲的容量,也就是单次 fill 能要求的最大字节数。正常解码只需
+// 容纳一个最大帧(表内码率不超过 1441 B,free format 不超过 4097 B)加确认下一帧同步位的
+// 4 B。最大的请求见下面的编译期检查。同步搜索的 64 KiB 预算按丢弃的字节计,与缓冲大小
+// 无关。
+const streamBufSize = 16 << 10
+
+// 编译期检查:最大的几个 fill 请求放得下。free format 首帧的确认要看两个最长的帧、两个
+// 帧头与识别标签的字节。在一个 free format 帧内找重新同步的候选要看这一帧加 resyncWindow。
+// Lyrics3 v1 要看到正文的结尾标记。
+const (
+	_ = uint(streamBufSize - (2*maxFreeFrameSize + 8 + tagProbeSize))
+	_ = uint(streamBufSize - (2*(maxFreeFrameSize+1) + tagProbeSize))
+	_ = uint(streamBufSize - (len("LYRICSBEGIN") + lyrics3v1Max + len("LYRICSEND")))
+)
 
 // stream 在调用方的 io.Reader 上提供有界缓冲,正确处理该接口的边角行为:
 // 短读、数据与 EOF 或错误同时返回(数据先用,错误等缓冲耗尽后再上报)、
@@ -28,9 +38,9 @@ type stream struct {
 	origin    int64
 }
 
-func newStream(r io.Reader) *stream {
+func newStream(r io.Reader) stream {
 	back := make([]byte, streamBufSize)
-	return &stream{r: r, back: back, buf: back[:0]}
+	return stream{r: r, back: back, buf: back[:0]}
 }
 
 func (s *stream) tell() int64 { return s.off }

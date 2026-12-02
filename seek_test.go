@@ -364,6 +364,7 @@ func TestSeekOnDamagedStreams(t *testing.T) {
 				if n, err := d.Length(ctx); m.name == "lenient" && (err != nil || n < 0) {
 					t.Fatalf("%s trial %d: lenient Length=(%d, %v)", name, trial, n, err)
 				}
+				checkIndex(t, &d.fr)
 			}
 		}
 	}
@@ -512,7 +513,7 @@ func TestPrerollCoversEveryFormatWhenFollowing(t *testing.T) {
 		ds := map[string]*Decoder{}
 		for name, b := range headers {
 			h, _ := parseFrameHeader(b)
-			d := &Decoder{fr: &framer{freeBase: base}, header: h}
+			d := &Decoder{fr: framer{freeBase: base}, header: h}
 			need = max(need, d.preroll())
 			ds[name] = d
 		}
@@ -700,4 +701,93 @@ func TestUnconfirmedFirstFrameAfterLength(t *testing.T) {
 			}
 		}
 	}
+}
+
+// countingSource 是可以回退的输入,记下读出的字节数。
+type countingSource struct {
+	*bytes.Reader
+	read int64
+}
+
+func (c *countingSource) Read(p []byte) (int, error) {
+	n, err := c.Reader.Read(p)
+	c.read += int64(n)
+	return n, err
+}
+
+// 顺序解码到很后面再往回定位,只从最近的索引点开始分帧,不从流的开头重读。输出与顺序
+// 解码逐位相同,索引有序、不超过上限。
+func TestSeekBackAfterLongSequentialDecode(t *testing.T) {
+	ctx := context.Background()
+	data := readCorpus(t, "dense5min-stereo-44k1-cbr128-lame.mp3")
+	_, want, err := decodeMode(t, bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	total := int64(len(want) / 2)
+	src := &countingSource{Reader: bytes.NewReader(data)}
+	d, err := NewDecoder(ctx, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readSome(t, d, int(total*9/10), 8192)
+	// 往回 1 秒:要读的是目标前一个索引间隔加上 preroll 的那几帧,远小于整个文件
+	before := src.read
+	p := total*9/10 - 44100
+	if err := d.Seek(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if got := readSome(t, d, 3000, 8192); !slices.Equal(got, want[p*2:(p+3000)*2]) {
+		t.Fatalf("Seek(%d) differs from sequential decode", p)
+	}
+	if n := src.read - before; n > 128<<10 {
+		t.Fatalf("seeking back 1 s read %d bytes of a %d-byte file, want at most 128 KiB", n, len(data))
+	}
+	rng := rand.New(rand.NewSource(21))
+	for i := 0; i < 40; i++ {
+		p := rng.Int63n(total - 3000)
+		if err := d.Seek(ctx, p); err != nil {
+			t.Fatalf("Seek(%d): %v", p, err)
+		}
+		if got := readSome(t, d, 3000, 8192); !slices.Equal(got, want[p*2:(p+3000)*2]) {
+			t.Fatalf("Seek(%d) after a long sequential decode differs from sequential decode", p)
+		}
+	}
+	for k := 1; k < d.fr.nIndex; k++ {
+		if d.fr.index[k].sample-d.fr.index[k-1].sample < d.fr.indexSpacing {
+			t.Fatalf("index points %d and %d are %d samples apart, spacing %d", k-1, k, d.fr.index[k].sample-d.fr.index[k-1].sample, d.fr.indexSpacing)
+		}
+	}
+	if d.fr.nIndex < maxIndexPoints/2 {
+		t.Fatalf("only %d index points after decoding a 5-minute stream", d.fr.nIndex)
+	}
+}
+
+// checkIndex 检查索引有序,相邻两点至少相隔 indexSpacing 个采样。解码器丢弃的帧让帧数
+// 回退,同一个位置读两遍时,这样检查才能发现重复记下的点。
+func checkIndex(t *testing.T, f *framer) {
+	t.Helper()
+	for k := 1; k < f.nIndex; k++ {
+		if gap := f.index[k].sample - f.index[k-1].sample; gap < f.indexSpacing {
+			t.Fatalf("index points %d and %d (samples %d, %d) are closer than the spacing %d",
+				k-1, k, f.index[k-1].sample, f.index[k].sample, f.indexSpacing)
+		}
+	}
+}
+
+// 同一段位置读了几遍,每遍的帧数都不同,索引也不会把同一个位置记两次,相邻两点的间隔
+// 不小于 indexSpacing。解码时丢弃的帧不计数,之后定位只分帧不解码,经过同一处时帧数就
+// 更大,各遍的帧数差也随丢弃的帧数增长。
+func TestIndexDoesNotRecordAPositionTwice(t *testing.T) {
+	f := newFramer(bytes.NewReader(nil), false, false)
+	for _, extra := range []int64{0, 5, 11, 23, 47, 95} {
+		for k := int64(0); k < 3000; k++ {
+			f.samples, f.frames = k*1152, k+extra
+			f.recordIndex()
+		}
+	}
+	if f.nIndex < maxIndexPoints/2 {
+		t.Fatalf("%d index points for 600 frames", f.nIndex)
+	}
+	checkIndex(t, &f)
 }

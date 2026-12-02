@@ -242,13 +242,46 @@ func decodeLinesOf(t *testing.T, gi *granuleInfo, bm *bandMap, scf []int, is *[5
 	return out[0]
 }
 
+// lineBands 直接按带宽表列出每条谱线所在的 scalefactor 带,以及短块带的窗口号(长块带为
+// -1)。它不经过 bandMap,反量化的用例用它算期望值,带图的用例拿它对照。
+func lineBands(v mpegVersion, srIdx int, shape blockShape) (band, win [576]int) {
+	row := srSfbRow(v, srIdx)
+	nLong := 8
+	if v != mpeg1 {
+		nLong = 6
+	}
+	var widths []uint8
+	short := 0 // widths 中短块带从这个下标开始,之前是长块带
+	switch shape {
+	case shapeLong:
+		widths, short = sfbLongWidths[row][:22], 22
+	case shapeShort:
+		widths = sfbShortWidths[row][:39]
+	default:
+		widths, short = mixedWidths(row, nLong), nLong
+	}
+	pos := 0
+	for k, w := range widths {
+		for range int(w) {
+			band[pos], win[pos] = k, -1
+			if k >= short {
+				win[pos] = (k - short) % 3
+			}
+			pos++
+		}
+	}
+	return band, win
+}
+
 // 反量化逐条谱线符合 ISO 11172-3 §2.4.3.4 的公式。用例覆盖长/短/混合块、
 // subblock_gain、preflag(pretab)、scalefac_scale 与 linbits 范围的大值。
 func TestDequantizeMatchesFormula(t *testing.T) {
 	rng := rand.New(rand.NewSource(3))
 	for _, shape := range []blockShape{shapeLong, shapeShort, shapeMixed} {
 		for trial := 0; trial < 20; trial++ {
-			bm := bandMapFor(mpeg1, rng.Intn(3), shape)
+			sr := rng.Intn(3)
+			bm := bandMapFor(mpeg1, sr, shape)
+			band, win := lineBands(mpeg1, sr, shape)
 			gi := &granuleInfo{
 				globalGain:    100 + rng.Intn(120),
 				scalefacScale: rng.Intn(2),
@@ -273,14 +306,14 @@ func TestDequantizeMatchesFormula(t *testing.T) {
 			}
 			xr := decodeLinesOf(t, gi, bm, scf, &is)
 			for i, v := range is {
-				b := bm.scfIdx[i]
+				b := band[i]
 				s := float64(scf[b])
 				if gi.preflag != 0 && bm.long && b < 22 {
 					s += float64(pretab[b])
 				}
 				e := float64(gi.globalGain - 210)
-				if bm.short[i] {
-					e -= 8 * float64(gi.subblockGain[bm.window[i]])
+				if win[i] >= 0 {
+					e -= 8 * float64(gi.subblockGain[win[i]])
 				}
 				want := math.Pow(math.Abs(float64(v)), 4.0/3.0) * math.Pow(2, e/4) *
 					math.Pow(2, -float64(gi.scalefacScale+1)/2*s)
@@ -530,6 +563,7 @@ func TestDequantizeGainExtremes(t *testing.T) {
 	}
 	for _, shape := range []blockShape{shapeLong, shapeShort, shapeMixed} {
 		bm := bandMapFor(mpeg2, 0, shape)
+		band, win := lineBands(mpeg2, 0, shape)
 		for _, gg := range []int{0, 255} {
 			for _, scale := range []int{0, 1} {
 				for _, sub := range []int{0, 7} {
@@ -546,13 +580,13 @@ func TestDequantizeGainExtremes(t *testing.T) {
 							}
 							xr := decodeLinesOf(t, &gi, bm, scf[:], &is)
 							for i, got := range xr {
-								b := bm.scfIdx[i]
+								b := band[i]
 								s := float64(scfVal)
 								if pre != 0 && bm.long {
 									s += float64(pretab[b])
 								}
 								e := float64(gg-210) / 4
-								if bm.short[i] {
+								if win[i] >= 0 {
 									e -= 2 * float64(sub)
 								}
 								want := math.Exp2(e - float64(scale+1)*s/2)
@@ -685,19 +719,21 @@ func TestRegionBoundsSwitched(t *testing.T) {
 	}
 }
 
-// 带的起点与逐条谱线的 scfIdx 一致。fillGains 按带的起点填增益,反量化的用例用 scfIdx
-// 算期望值。
-func TestBandStartsMatchLineIndex(t *testing.T) {
+// 带图与带宽表一致:每个带的起点、终点与短块窗口号,和直接按带宽表数出来的相同。
+// fillGains 按带的起点填增益,所以这也保证了每条谱线拿到所在带的增益。
+func TestBandMapsMatchWidthTables(t *testing.T) {
 	for v := range bandMaps {
 		for sr := range bandMaps[v] {
 			for shape, bm := range bandMaps[v][sr] {
-				if len(bm.sfbStart) != bm.scfLen+1 || bm.sfbStart[bm.scfLen] != 576 {
-					t.Fatalf("v%d sr%d shape %d: %d band starts for %d bands, last %d", v, sr, shape, len(bm.sfbStart), bm.scfLen, bm.sfbStart[bm.scfLen])
+				band, win := lineBands(mpegVersion(v), sr, blockShape(shape))
+				if len(bm.sfbStart) != bm.scfLen+1 || bm.sfbStart[0] != 0 || bm.sfbStart[bm.scfLen] != 576 {
+					t.Fatalf("v%d sr%d shape %d: %d band starts for %d bands, first %d, last %d", v, sr, shape, len(bm.sfbStart), bm.scfLen, bm.sfbStart[0], bm.sfbStart[len(bm.sfbStart)-1])
 				}
 				for b := 0; b < bm.scfLen; b++ {
 					for i := bm.sfbStart[b]; i < bm.sfbStart[b+1]; i++ {
-						if bm.scfIdx[i] != b {
-							t.Fatalf("v%d sr%d shape %d: line %d is in band %d by scfIdx, band %d by sfbStart", v, sr, shape, i, bm.scfIdx[i], b)
+						if band[i] != b || win[i] != int(bm.bandWin[b]) {
+							t.Fatalf("v%d sr%d shape %d: line %d is in band %d window %d by the width table, band %d window %d by the band map",
+								v, sr, shape, i, band[i], win[i], b, bm.bandWin[b])
 						}
 					}
 				}

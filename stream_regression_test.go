@@ -148,12 +148,8 @@ func TestLAMEEncoderField(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			b := make([]byte, 36)
 			copy(b, tc.name)
-			l, ok := parseLAMETag(b)
-			if ok != tc.want {
+			if _, ok := parseLAMETag(b); ok != tc.want {
 				t.Fatalf("parseLAMETag(%q) ok=%v, want %v", tc.name, ok, tc.want)
-			}
-			if ok && l.encoder != tc.name {
-				t.Fatalf("encoder=%q, want %q", l.encoder, tc.name)
 			}
 		})
 	}
@@ -177,7 +173,7 @@ func TestXingWithoutLAMEPreservesFrameCount(t *testing.T) {
 			if d == nil {
 				t.Fatalf("NewDecoder failed: %v", err)
 			}
-			if d.xing == nil || d.xing.frames == nil || *d.xing.frames != uint32(declared) || d.Trimmed() {
+			if !d.hasXing || !d.xing.hasFrames || d.xing.frames != uint32(declared) || d.Trimmed() {
 				t.Fatalf("Xing=%+v Trimmed()=%v, want count %d without trimming", d.xing, d.Trimmed(), declared)
 			}
 			want := "ok"

@@ -12,12 +12,11 @@ type reservoir struct {
 // 的帧可以更长,那时视图按需增长。
 const maxMainData = 1441
 
-func newReservoir(max int) *reservoir {
-	return &reservoir{
-		buf: make([]byte, 0, max),
-		max: max,
-		win: make([]byte, 0, max+maxMainData),
-	}
+// newReservoir 返回上限 max 字节的 bit reservoir。buf 与 win 共用一次分配,buf 的容量
+// 截在 max,往里追加不会越进 win。
+func newReservoir(max int) reservoir {
+	block := make([]byte, max+max+maxMainData)
+	return reservoir{buf: block[:0:max], max: max, win: block[max:max]}
 }
 
 // assemble 返回该帧完整 main_data 视图:reservoir 尾部 mainDataBegin 字节起,

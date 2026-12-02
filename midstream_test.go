@@ -266,8 +266,8 @@ func TestTinyFrameHoldingMagicBytesIsAudio(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if r := d.Report(); !r.Clean() || r.AudioFrames != 4 || r.MidstreamTags != 0 || d.vbri != nil {
-				t.Fatalf("report %+v, vbri %+v: want 4 audio frames and no tag frame", r, d.vbri)
+			if r := d.Report(); !r.Clean() || r.AudioFrames != 4 || r.MidstreamTags != 0 || d.hasVBRI {
+				t.Fatalf("report %+v, VBRI %v: want 4 audio frames and no tag frame", r, d.hasVBRI)
 			}
 		})
 	}

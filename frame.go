@@ -184,7 +184,7 @@ func (d *Decoder) decodeAudio(frame []byte, fh frameHeader, conceal bool) error 
 			if gi.windowSwitching && gi.mixedBlock {
 				nLongSub = 2
 			}
-			d.chState[ch].imdctBlock(&d.spec[ch].xr, nz, bt, nLongSub, bm[ch], &d.td)
+			d.chState[ch].imdctBlock(&d.spec[ch].xr, nz, bt, nLongSub, bm[ch], &d.reorder, &d.td)
 			synthGranule(&d.synthSt[ch], &d.td, out[gr*576*nch+ch:], nch)
 		}
 	}
@@ -229,14 +229,14 @@ func cutFrames(s []float64, pos, from, to int64, nch int) []float64 {
 }
 
 // pcmReserve 确保 PCM 队列尾部有 n 个空位并返回该区间(尚未计入队列)。
-// 已交付样本只在空间不足时整体搬走。ReadPCM 只在队列交付完时解码,未交付样本
-// 至多一帧,队列容量因此有界。
+// 已交付样本只在空间不足时整体搬走。ReadPCM 只在队列交付完时解码,所以搬走时没有
+// 未交付的样本,队列有一帧的容量就够,不留余量。帧变长时(跟随格式变化)才重新分配。
 func (d *Decoder) pcmReserve(n int) []float64 {
 	if len(d.pcm)+n > cap(d.pcm) {
 		live := copy(d.pcm, d.pcm[d.pcmOff:])
 		d.pcm, d.pcmOff = d.pcm[:live], 0
 		if live+n > cap(d.pcm) {
-			grown := make([]float64, live, 2*(live+n))
+			grown := make([]float64, live, live+n)
 			copy(grown, d.pcm)
 			d.pcm = grown
 		}
@@ -249,7 +249,7 @@ func (d *Decoder) finish() error {
 	d.total = d.fr.samples
 	if n := d.declaredFrames(); n >= 0 && d.framesDecoded != n && !d.seeked {
 		what := "audio frame count vs VBRI declaration"
-		if d.xing != nil {
+		if d.hasXing {
 			what = "audio frame count vs Xing declaration"
 		}
 		if err := d.tolerate(&TruncatedError{Offset: d.fr.offset(), What: what}); err != nil {

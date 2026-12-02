@@ -190,7 +190,7 @@ func TestXingFrameCountUnknown(t *testing.T) {
 			copy(f[xo+8:], f[xo+12:]) // 删去 4 字节帧数,其后的字段前移
 			clear(f[len(f)-4:])
 			setLAMETagCRC(f, lo-4) // LAME 扩展随之前移 4 字节
-			if x, off, err := parseXing(f[xo:]); err != nil || x.frames != nil || xo+off != lo-4 {
+			if x, off, err := parseXing(f[xo:]); err != nil || x.hasFrames || xo+off != lo-4 {
 				t.Fatalf("constructed Xing header: %+v, LAME offset %d (want %d), err=%v", x, xo+off, lo-4, err)
 			}
 		}},

@@ -16,22 +16,24 @@ const (
 // Xing/Info/VBRI 标签帧,之后逐帧确认帧边界,并识别帧之间与音频之后的标签。
 // 解码核心只处理它交出的帧。
 type framer struct {
-	s           *stream
+	s           stream
 	strict      bool
-	follow      bool         // 跟随流中途的格式变化(FollowFormat)
-	rep         Report       // 报告:分帧层与解码器记下的异常、标签与计数。帧数在 Decoder.Report 中补齐
-	header      frameHeader  // 流的格式。首帧确定,follow 为真时随格式变化更新
-	headerBytes [4]byte      // 确定 header 的那个帧头的原始字节,索引点里存它而不存解析结果
-	freeBase    int          // free format 流里不含 padding 的帧长,0 表示流不是 free format
-	frames      int64        // 已交出的音频帧数,不含标签帧
-	samples     int64        // 下一个音频帧的第一个采样在流里的序号,每个交出的帧都按满帧计
-	index       []indexPoint // 定位用的索引,只在源能回退时记
-	indexStride int64        // 每隔多少个音频帧记一个索引点
-	indexed     int64        // 自上一个索引点以来交出的音频帧数
-	pending     int          // 上一次交出的帧长。这一帧到下一次调用 next 时才丢弃,所以交出的帧在解码期间有效
-	tagBytes    int64        // 已跳过的标签字节数。严格模式下受 tagSkipBudget 约束,宽松模式超出只记入报告
-	gap         bool         // 跳过了标签帧、垃圾或丢弃了帧,其后的帧尚未交出
-	unconfirmed bool         // 首帧在源出错时未经确认就被接受,尚未交出
+	follow      bool        // 跟随流中途的格式变化(FollowFormat)
+	rep         Report      // 报告:分帧层与解码器记下的异常、标签与计数。帧数在 Decoder.Report 中补齐
+	header      frameHeader // 流的格式。首帧确定,follow 为真时随格式变化更新
+	headerBytes [4]byte     // 确定 header 的那个帧头的原始字节,索引点里存它而不存解析结果
+	freeBase    int         // free format 流里不含 padding 的帧长,0 表示流不是 free format
+	frames      int64       // 已交出的音频帧数,不含标签帧
+	samples     int64       // 下一个音频帧的第一个采样在流里的序号,每个交出的帧都按满帧计
+	// 定位用的索引,index[:nIndex] 按流里的位置有序。数组直接放在 framer 里,随 Decoder 一次
+	// 分配,所以顺序解码时就记下也不额外分配,任何一次定位只要从最近的点分帧
+	index        [maxIndexPoints]indexPoint
+	nIndex       int
+	indexSpacing int64 // 相邻索引点之间至少相隔多少个采样
+	pending      int   // 上一次交出的帧长。这一帧到下一次调用 next 时才丢弃,所以交出的帧在解码期间有效
+	tagBytes     int64 // 已跳过的标签字节数。严格模式下受 tagSkipBudget 约束,宽松模式超出只记入报告
+	gap          bool  // 跳过了标签帧、垃圾或丢弃了帧,其后的帧尚未交出
+	unconfirmed  bool  // 首帧在源出错时未经确认就被接受,尚未交出
 }
 
 // audioFrame 是分帧层交出的一个音频帧。
@@ -46,16 +48,22 @@ type audioFrame struct {
 // errEndOfAudio 表示音频正常结束:流在帧边界结束,或其后只有可识别的尾部标签。
 var errEndOfAudio = errors.New("gl3d: end of audio")
 
-// streamInfo 是打开流时由首帧与标签帧确定的信息。
+// streamInfo 是打开流时由首帧与标签帧确定的信息。has 开头的字段为假时,对应的
+// 信息不存在或不采用。
 type streamInfo struct {
-	header frameHeader
-	xing   *xingInfo
-	vbri   *vbriInfo
-	lame   *lameTag
+	header  frameHeader
+	xing    xingInfo
+	hasXing bool
+	vbri    vbriInfo
+	hasVBRI bool
+	lame    lameTag
+	hasLAME bool
 }
 
-func newFramer(r io.Reader, strict, follow bool) *framer {
-	return &framer{s: newStream(r), strict: strict, follow: follow, indexStride: 1}
+// newFramer 返回读 r 的分帧层。framer 与其中的 stream 都按值放进 Decoder,所以构造时
+// 只分配输入缓冲。
+func newFramer(r io.Reader, strict, follow bool) framer {
+	return framer{s: newStream(r), strict: strict, follow: follow, indexSpacing: minIndexSpacing}
 }
 
 // open 跳过开头的标签,定位首个音频帧并确定格式。首帧是标签帧时解析后整帧跳过。
@@ -440,10 +448,8 @@ func (f *framer) readMetaFrame(ctx context.Context, info *streamInfo) error {
 		// 帧数与 gapless 字段都不可信,所以整帧仍按标签帧跳过,但不采用其字段
 		l, hasLAME := parseLAMETag(frame[off+lameOff:])
 		if !hasLAME || infoTagCRCValid(frame, off+lameOff+34) {
-			info.xing = x
-			if hasLAME {
-				info.lame = l
-			}
+			info.xing, info.hasXing = x, true
+			info.lame, info.hasLAME = l, hasLAME
 		}
 		f.s.drop(h.frameSize)
 		f.unconfirmed = false // 标签帧不会成为音频,未确认标记随它一起丢弃
@@ -453,7 +459,7 @@ func (f *framer) readMetaFrame(ctx context.Context, info *streamInfo) error {
 			cerr := &CorruptError{Frame: 0, Detail: "malformed VBRI header: " + err.Error()}
 			return f.metaMalformed(cerr, h.frameSize)
 		}
-		info.vbri = v
+		info.vbri, info.hasVBRI = v, true
 		f.s.drop(h.frameSize)
 		f.unconfirmed = false
 	}
