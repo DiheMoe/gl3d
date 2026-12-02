@@ -95,6 +95,11 @@ func TestStreamingInvarianceMatrix(t *testing.T) {
 		{"chunks", func(b []byte) io.Reader { return &chunkReader{data: b, rng: rand.New(rand.NewSource(5)), max: 4096} }},
 		{"smallchunks", func(b []byte) io.Reader { return &chunkReader{data: b, rng: rand.New(rand.NewSource(6)), max: 7} }},
 		{"stutter", func(b []byte) io.Reader { return &stutterReader{r: bytes.NewReader(b)} }},
+		// 每块至多 7 字节,块之间夹着 (0, nil)。凑满一帧要读上百次,其间无进展的次数累计起来
+		// 超过判为持续无进展的次数。读到数据时计数要清零,否则解码会误报 io.ErrNoProgress
+		{"stutter smallchunks", func(b []byte) io.Reader {
+			return &stutterReader{r: &chunkReader{data: b, rng: rand.New(rand.NewSource(7)), max: 7}}
+		}},
 	}
 	for _, file := range files {
 		data := readCorpus(t, file)

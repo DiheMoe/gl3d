@@ -101,6 +101,39 @@ func TestFollowFormatAcrossSampleRates(t *testing.T) {
 	}
 }
 
+// 只变声道数时解码状态不复位,第 0 声道的重叠部分与合成滤波器状态接着用。前一段是立体声
+// 帧,第 0 声道的谱数据与单声道流的对应帧相同,第 1 声道为零,也不用 MS 与 intensity。
+// 所以前一段的第 0 声道接上后一段,与整条单声道流的解码逐位相同。复位的话,变化之后的
+// 第一帧缺了前一帧的重叠部分,输出就不同。
+func TestFollowFormatKeepsStateAcrossChannelCounts(t *testing.T) {
+	frames := make([][2][2]l3Gran, 12)
+	for f := range frames {
+		for gr := range 2 {
+			frames[f][gr][0] = l3Gran{lines: pattern(200, 1+(2*f+gr)%6)}
+		}
+	}
+	const at = 6
+	want := alone(t, buildL3Stream(t, 3, 0, frames))
+	data := cat(buildL3Stream(t, 0, 0, frames[:at]), buildL3Stream(t, 3, 0, frames[at:]))
+	for _, m := range bothModes {
+		_, parts, err := followAll(t, data, m.opts...)
+		if err != nil {
+			t.Fatalf("%s: %v", m.name, err)
+		}
+		if len(parts) != 2 || parts[0].ch != 2 || parts[1].ch != 1 {
+			t.Fatalf("%s: %d parts, want stereo then mono", m.name, len(parts))
+		}
+		var got []float64
+		for i := 0; i < len(parts[0].pcm); i += 2 {
+			got = append(got, parts[0].pcm[i])
+		}
+		got = append(got, parts[1].pcm...)
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s: channel 0 across the change differs from the mono stream", m.name)
+		}
+	}
+}
+
 // 单独一个格式不同的帧得不到下一帧的确认,更可能是帧头损坏,仍按不跟随时处理:严格
 // 模式报不支持,宽松模式跳过。没有 ErrFormatChanged。
 func TestFollowFormatNeedsConfirmation(t *testing.T) {

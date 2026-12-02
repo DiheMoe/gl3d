@@ -129,6 +129,19 @@ func TestIMDCTBlockMatchesReference(t *testing.T) {
 	}
 }
 
+// 抗混叠蝶形的系数由 ISO 11172-3 Table B.9 的 ci 算出,cs = 1/√(1+ci²),ca = ci·cs。
+// 这里另抄一份 ci,核对解码器里的那份。最小的几个系数抄错末位时,输出的误差远低于与
+// 参考解码器对比的门槛,只有这样逐个核对才能发现。
+func TestAliasCoefficientsMatchISO(t *testing.T) {
+	ci := [8]float64{-0.6, -0.535, -0.33, -0.185, -0.095, -0.041, -0.0142, -0.0037}
+	for i, c := range ci {
+		cs := 1 / math.Sqrt(1+c*c)
+		if math.Abs(aliasCS[i]-cs) > 1e-15 || math.Abs(aliasCA[i]-c*cs) > 1e-15 {
+			t.Errorf("coefficient %d: cs=%.17g ca=%.17g, want %.17g and %.17g from ci=%g", i, aliasCS[i], aliasCA[i], cs, c*cs, c)
+		}
+	}
+}
+
 func TestAllZero(t *testing.T) {
 	var x [18]float64
 	if !allZero(&x) {
