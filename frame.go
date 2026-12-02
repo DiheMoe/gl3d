@@ -40,7 +40,7 @@ func (d *Decoder) decodeFrame(ctx context.Context) error {
 		d.rsv.reset()
 	}
 	if err := d.decodeAudio(af.data, af.header, !d.fr.strict && !af.unconfirmed); err != nil {
-		if af.unconfirmed {
+		if af.unconfirmed && d.fr.s.err != nil {
 			// 源出错时未经确认交出的首帧解码失败,多半是伪同步,所以报告真正的原因
 			return d.fr.s.err
 		}
@@ -199,11 +199,15 @@ func (d *Decoder) decodeAudio(frame []byte, fh frameHeader, conceal bool) error 
 // out 是这一帧的交错采样,解码序号从 pcmTotal 起。落在 gapless 裁剪区间内的采样帧丢弃。
 func (d *Decoder) commit(out []float64, nch int) {
 	pos := d.pcmTotal
+	end := pos + int64(len(out)/nch)
 	// 尾裁区间按帧在流中的位置给出,换算到解码序号要减去解码时丢弃的帧。换算后不低于
-	// 头裁区间,先删尾裁区间就不改变头裁区间内的下标
-	shift := d.dropped
-	keep := cutFrames(out, pos, max(d.tailFrom-shift, d.headTrim), max(d.tailTo-shift, d.headTrim), nch)
-	keep = cutFrames(keep, pos, 0, d.headTrim, nch)
+	// 头裁区间
+	from, to := max(d.tailFrom-d.dropped, d.headTrim), max(d.tailTo-d.dropped, d.headTrim)
+	keep := cutFrames(out, pos, from, to, nch)
+	// 头裁与定位的下限去掉序号小于 lo 的采样帧。其中落在尾裁区间里的上面已经删掉
+	lo := min(max(d.headTrim, d.floor), end)
+	front := max(lo-pos, 0) - max(min(lo, to)-max(pos, from), 0)
+	keep = keep[:copy(keep, keep[int(front)*nch:])]
 	if d.direct != nil {
 		d.directN = len(keep) / nch
 		return
@@ -242,7 +246,8 @@ func (d *Decoder) pcmReserve(n int) []float64 {
 
 // finish 在流结束时核对帧数声明与 gapless 填充。
 func (d *Decoder) finish() error {
-	if n := d.declaredFrames(); n >= 0 && d.framesDecoded != n {
+	d.total = d.fr.samples
+	if n := d.declaredFrames(); n >= 0 && d.framesDecoded != n && !d.seeked {
 		what := "audio frame count vs VBRI declaration"
 		if d.xing != nil {
 			what = "audio frame count vs Xing declaration"
@@ -251,7 +256,7 @@ func (d *Decoder) finish() error {
 			return err
 		}
 	}
-	if r := &d.fr.rep; !d.fr.strict && d.framesDecoded == 0 && (r.DroppedFrames > 0 || r.SkippedBytes > 0 || r.Truncated) {
+	if r := &d.fr.rep; !d.fr.strict && !d.seeked && d.framesDecoded == 0 && (r.DroppedFrames > 0 || r.SkippedBytes > 0 || r.Truncated) {
 		// 宽松模式丢掉了数据而一个帧也没有解出,所以没有可以交付的音频。没有帧被丢弃、跳过
 		// 或截断就什么也没丢,流里本来就没有音频帧(只有标签帧),照常结束
 		return ErrNoAudio
@@ -294,6 +299,7 @@ func (d *Decoder) ReadPCM(ctx context.Context, buf []float64) (int, error) {
 			copy(buf, d.pcm[d.pcmOff:d.pcmOff+n*nch])
 			d.pcmOff += n * nch
 			d.delivered += int64(n)
+			d.position += int64(n)
 			return n, nil
 		}
 		if d.finished {
@@ -321,15 +327,18 @@ func (d *Decoder) ReadPCM(ctx context.Context, buf []float64) (int, error) {
 		if n := d.directN; n > 0 {
 			d.directN = 0
 			d.delivered += int64(n)
+			d.position += int64(n)
 			return n, nil
 		}
 	}
 }
 
-// DecodedFrames 返回原始解码的 PCM 采样帧数(不含 gapless 裁剪)。
+// DecodedFrames 返回原始解码的 PCM 采样帧数(不含 gapless 裁剪)。定位过之后,它是
+// 已经解码到的位置,也就是下一帧的第一个采样在流里的序号。
 func (d *Decoder) DecodedFrames() int64 { return d.pcmTotal }
 
-// Frames 返回实际交付的 PCM 采样帧数(gapless 裁剪后)。io.EOF 后为最终值。
+// Frames 返回实际交付的 PCM 采样帧数(gapless 裁剪后)。io.EOF 后为最终值。定位过
+// 之后它只是交付过的数量,流的总长度由 Length 给出。
 func (d *Decoder) Frames() int64 { return d.delivered }
 
 // Trimmed 报告是否应用了 gapless 裁剪。返回 false 时 Frames 代表解码输出

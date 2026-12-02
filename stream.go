@@ -21,6 +21,11 @@ type stream struct {
 	off  int64  // buf[0] 在流中的绝对偏移
 	eof  bool   // 底层已返回 EOF
 	err  error  // 黏性非 EOF 源错误
+
+	// seekState 记下源能否回退:0 还没有试过,1 能,-1 不能。origin 是流的偏移 0 在源里
+	// 的位置,调用方传进来的源不一定停在自己的开头
+	seekState int8
+	origin    int64
 }
 
 func newStream(r io.Reader) *stream {
@@ -88,4 +93,48 @@ func (s *stream) skip(ctx context.Context, n int64) (bool, error) {
 		n -= int64(m)
 	}
 	return true, nil
+}
+
+// maySeek 报告源是否实现了 io.Seeker。它不调用源,所以顺序解码时可以随便问。
+func (s *stream) maySeek() bool {
+	_, ok := s.r.(io.Seeker)
+	return ok
+}
+
+// seekable 报告源能否回退。实现了 io.Seeker 还不够,管道上的文件也实现了它,有的源只能
+// 报告位置而不能移动。所以第一次问到时先向源查询当前位置,再定位到这个位置上,两步都
+// 成功才算能回退,同时由查到的位置算出 origin。
+func (s *stream) seekable() bool {
+	if s.seekState == 0 {
+		s.seekState = -1
+		if sk, ok := s.r.(io.Seeker); ok {
+			// 源停在已读到的数据之后,也就是流的偏移 s.off+len(s.buf) 处
+			if cur, err := sk.Seek(0, io.SeekCurrent); err == nil {
+				if _, err := sk.Seek(cur, io.SeekStart); err == nil {
+					s.origin, s.seekState = cur-s.off-int64(len(s.buf)), 1
+				}
+			}
+		}
+	}
+	return s.seekState > 0
+}
+
+// seekTo 把读取位置移到流中的偏移 off。off 落在缓冲里时只前移缓冲的起点,任何源都可以。
+// 否则源必须能回退,不然返回 ErrNotSeekable,位置不变。源定位成功之后,此前的源错误
+// 不再保留,因为源已经回到出错处之前,再读到那里时它会再报一次。源定位失败成为黏性
+// 错误,因为此后源的位置不再可知。
+func (s *stream) seekTo(off int64) error {
+	if off >= s.off && off <= s.off+int64(len(s.buf)) {
+		s.drop(int(off - s.off))
+		return nil
+	}
+	if !s.seekable() {
+		return ErrNotSeekable
+	}
+	if _, err := s.r.(io.Seeker).Seek(s.origin+off, io.SeekStart); err != nil {
+		s.err = err
+		return err
+	}
+	s.buf, s.off, s.eof, s.err = s.back[:0], off, false, nil
+	return nil
 }

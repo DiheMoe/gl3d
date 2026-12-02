@@ -9,7 +9,7 @@ import (
 // 顺序使用,不是并发安全的。多个实例之间不共享可变状态,可以并发解码。
 type Decoder struct {
 	fr     *framer
-	header frameHeader // 流当前的格式。首帧确定,跟随格式变化时更新
+	header frameHeader // 流当前的格式。首帧确定,跟随格式变化或定位时更新
 
 	xing *xingInfo
 	vbri *vbriInfo
@@ -37,17 +37,24 @@ type Decoder struct {
 	badPadding                 bool // 填充超出头裁之后的长度,所以不做尾裁,流结束时报告
 	trimming                   bool
 
-	// held 是分帧层已经交出、还没有解码的帧:格式变了,要先让调用方知道。hasHeld 为真
-	// 时有效,它的数据在下一次调用分帧层之前不变
+	// held 是分帧层已经交出、还没有解码的帧。格式变了要先让调用方知道时,以及定位之后
+	// 要从它开始解码时,帧留在这里。hasHeld 为真时有效,它的数据在下一次调用分帧层之前
+	// 不变
 	held    audioFrame
 	hasHeld bool
 
 	framesDecoded int64 // 已解码音频帧数,不含标签帧
 	dropped       int64 // 解码时丢弃的帧占的采样帧数。丢弃的原因是 side info 非法,或所需位数超出 main data
-	pcmTotal      int64 // 已产出 PCM 采样帧数,含被裁剪部分
+	pcmTotal      int64 // 已产出 PCM 采样帧数,含被裁剪部分。定位之后是下一帧在流里的采样序号
 	delivered     int64
-	finished      bool
-	termErr       error
+	position      int64 // 下一个要交付的采样帧的序号
+	floor         int64 // 流里序号小于它的采样不交付,由 Seek 设定
+	total         int64 // 流的总采样数,每个音频帧按满帧计。-1 表示还不知道
+	seeked        bool  // 定位过。此后帧数不再代表整条流,流结束时不核对声明的帧数
+
+	firstSamplesPerFrame int // 首帧每声道的采样数,声明的帧数按它换算
+	finished             bool
+	termErr              error
 }
 
 // SampleRate 返回流的采样率(Hz),保持输入原值,不重新采样。
@@ -59,7 +66,8 @@ func (d *Decoder) Channels() int { return d.header.channels() }
 // NewDecoder 读取定位首个有效音频帧及确认格式所需的数据。
 // 返回时采样率与声道数已确定,预读的数据不丢失,继续参与正常解码。
 // r 由调用方拥有,解码器不会关闭它,也不启动后台 goroutine,
-// 所有读取都发生在调用过程中。选项按传入顺序生效。
+// 所有读取都发生在调用过程中。r 实现了 io.Seeker 时,只有 Seek 与 Length 可能调用它的
+// Seek,顺序解码不调用。选项按传入顺序生效。
 //
 // 默认是宽松模式。宽松模式下,可以容忍的异常结构跳过并记入 Report,
 // 不终止解码。Strict 选择严格模式。
@@ -75,7 +83,8 @@ func NewDecoder(ctx context.Context, r io.Reader, opts ...Option) (*Decoder, err
 	if err != nil {
 		return nil, err
 	}
-	d := &Decoder{fr: fr, header: info.header, xing: info.xing, vbri: info.vbri, lame: info.lame}
+	d := &Decoder{fr: fr, header: info.header, xing: info.xing, vbri: info.vbri, lame: info.lame, total: -1}
+	d.firstSamplesPerFrame = d.header.samplesPerFrame
 	d.rsv = newReservoir(reservoirSize(d.header.version))
 	if d.lame != nil {
 		d.trimming = true

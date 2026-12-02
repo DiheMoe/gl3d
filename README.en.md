@@ -34,7 +34,19 @@ for {
 }
 ```
 
-`NewDecoder` reads from any `io.Reader` and never seeks. `ReadPCM` writes interleaved `float64` samples at full scale 1.0 and returns the number of sample frames it wrote. Samples are not clipped and may exceed ±1. The part of the buffer after the delivered sample frames may be overwritten. `SampleRate` and `Channels` report the stream's own sample rate and channel count, because gl3d does not resample or remix.
+`NewDecoder` reads sequentially from any `io.Reader`. `ReadPCM` writes interleaved `float64` samples at full scale 1.0 and returns the number of sample frames it wrote. Samples are not clipped and may exceed ±1. The part of the buffer after the delivered sample frames may be overwritten. `SampleRate` and `Channels` report the stream's own sample rate and channel count, because gl3d does not resample or remix.
+
+### Seeking and length
+
+```go
+err := d.Seek(ctx, p)     // the next ReadPCM starts at sample frame p
+pos := d.Position()       // index of the next sample frame to be delivered
+n, err := d.Length(ctx)   // total sample frames, -1 when unknown
+```
+
+Positions count sample frames and exclude what gapless trimming removes. On an intact stream, the output after a seek is bit-identical to decoding from the start up to the same position. Seeking forward works on any `io.Reader`. Seeking backward needs the input to implement `io.Seeker` and to be able to seek (a pipe cannot), otherwise `Seek` returns `ErrNotSeekable`.
+
+When the stream declares its frame count in a Xing/Info or VBRI header, `Length` computes the result without reading. Otherwise it scans to the end of the stream if the input implements `io.Seeker`, and returns -1 until the end has been decoded if it does not.
 
 ### Following format changes
 

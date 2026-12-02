@@ -108,3 +108,4 @@ jobs:
       - run: go test -run='^$' -fuzz=FuzzParseTags -fuzztime=30s .
       - run: go test -run='^$' -fuzz=FuzzFrameData -fuzztime=30s .
       - run: go test -run='^$' -fuzz=FuzzStream -fuzztime=30s .
+      - run: go test -run='^$' -fuzz=FuzzSeek -fuzztime=30s .

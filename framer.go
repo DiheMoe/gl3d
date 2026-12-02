@@ -18,15 +18,20 @@ const (
 type framer struct {
 	s           *stream
 	strict      bool
-	follow      bool        // 跟随流中途的格式变化(FollowFormat)
-	rep         Report      // 报告:分帧层与解码器记下的异常、标签与计数。帧数在 Decoder.Report 中补齐
-	header      frameHeader // 流的格式。首帧确定,follow 为真时随格式变化更新
-	freeBase    int         // free format 流里不含 padding 的帧长,0 表示流不是 free format
-	frames      int64       // 已交出的音频帧数,不含标签帧
-	pending     int         // 上一次交出的帧长。这一帧到下一次调用 next 时才丢弃,所以交出的帧在解码期间有效
-	tagBytes    int64       // 已跳过的标签字节数。严格模式下受 tagSkipBudget 约束,宽松模式超出只记入报告
-	gap         bool        // 跳过了标签帧、垃圾或丢弃了帧,其后的帧尚未交出
-	unconfirmed bool        // 首帧在源出错时未经确认就被接受,尚未交出
+	follow      bool         // 跟随流中途的格式变化(FollowFormat)
+	rep         Report       // 报告:分帧层与解码器记下的异常、标签与计数。帧数在 Decoder.Report 中补齐
+	header      frameHeader  // 流的格式。首帧确定,follow 为真时随格式变化更新
+	headerBytes [4]byte      // 确定 header 的那个帧头的原始字节,索引点里存它而不存解析结果
+	freeBase    int          // free format 流里不含 padding 的帧长,0 表示流不是 free format
+	frames      int64        // 已交出的音频帧数,不含标签帧
+	samples     int64        // 下一个音频帧的第一个采样在流里的序号,每个交出的帧都按满帧计
+	index       []indexPoint // 定位用的索引,只在源能回退时记
+	indexStride int64        // 每隔多少个音频帧记一个索引点
+	indexed     int64        // 自上一个索引点以来交出的音频帧数
+	pending     int          // 上一次交出的帧长。这一帧到下一次调用 next 时才丢弃,所以交出的帧在解码期间有效
+	tagBytes    int64        // 已跳过的标签字节数。严格模式下受 tagSkipBudget 约束,宽松模式超出只记入报告
+	gap         bool         // 跳过了标签帧、垃圾或丢弃了帧,其后的帧尚未交出
+	unconfirmed bool         // 首帧在源出错时未经确认就被接受,尚未交出
 }
 
 // audioFrame 是分帧层交出的一个音频帧。
@@ -50,7 +55,7 @@ type streamInfo struct {
 }
 
 func newFramer(r io.Reader, strict, follow bool) *framer {
-	return &framer{s: newStream(r), strict: strict, follow: follow}
+	return &framer{s: newStream(r), strict: strict, follow: follow, indexStride: 1}
 }
 
 // open 跳过开头的标签,定位首个音频帧并确定格式。首帧是标签帧时解析后整帧跳过。
@@ -66,7 +71,7 @@ func (f *framer) open(ctx context.Context) (streamInfo, error) {
 	if err != nil {
 		return streamInfo{}, err
 	}
-	f.header = h
+	f.header, f.headerBytes = h, [4]byte(f.s.buf[:4])
 	f.rep.Emphasis = h.emphasis
 	if h.emphasis != 0 {
 		if f.unconfirmed {
@@ -620,13 +625,18 @@ func (f *framer) frame(ctx context.Context) (af audioFrame, ok bool, err error) 
 			return audioFrame{}, false, err
 		}
 	}
+	f.recordIndex()
 	if changed {
-		f.header = fh
+		f.header, f.headerBytes = fh, [4]byte(f.s.buf[:4])
 	}
-	af = audioFrame{data: f.s.buf[:fh.frameSize], header: fh, gap: f.gap, unconfirmed: f.unconfirmed, changed: changed}
+	// 首帧当初因为源出错而未经确认。定位回来重读时源可能已经恢复,帧后看得到,上面的
+	// confirmEnd 就确认了它。只有这次仍然因为源出错而看不到帧后,才继续当作未确认
+	unconfirmed := f.unconfirmed && lookErr != nil && f.s.err != nil
+	af = audioFrame{data: f.s.buf[:fh.frameSize], header: fh, gap: f.gap, unconfirmed: unconfirmed, changed: changed}
 	f.gap, f.unconfirmed = false, false
 	f.pending = fh.frameSize
 	f.frames++
+	f.samples += int64(fh.samplesPerFrame)
 	return af, true, nil
 }
 

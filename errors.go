@@ -13,6 +13,10 @@ import (
 // 而一个帧也没有解出、没有交付任何采样时,宽松模式的 ReadPCM 返回它。
 var ErrNoAudio = errors.New("gl3d: no audio data")
 
+// ErrNotSeekable 表示 Seek 要回到已经读过的位置,而输入没有实现 io.Seeker。往前定位
+// 不需要回退,任何输入都可以。
+var ErrNotSeekable = errors.New("gl3d: source is not seekable")
+
 // ErrFormatChanged 表示下一帧的采样率或声道数与此前不同。只在传了 FollowFormat 时由
 // ReadPCM 返回,每处变化返回一次。它不终止解码:此前的采样已经全部交付,SampleRate 与
 // Channels 已是新格式,接着调用 ReadPCM 就得到新格式的采样。

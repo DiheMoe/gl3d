@@ -11,7 +11,9 @@
 // 输出逐字节相同。Clean 为假时,正常结束不代表码流完好。
 // Strict 选择严格模式,这些异常都以错误终止解码。
 //
-// FollowFormat 让解码器跟随流中途的格式变化,ReadPCM 在变化处返回一次 ErrFormatChanged。
+// Seek 把解码位置移到任意采样帧,Length 给出总采样帧数。流完好时,定位之后的输出与
+// 顺序解码逐位相同。FollowFormat 让解码器跟随流中途的格式变化,ReadPCM 在变化处返回
+// 一次 ErrFormatChanged。
 //
 // 两种模式下 NewDecoder 都可能返回:
 //

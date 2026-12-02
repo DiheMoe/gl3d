@@ -34,7 +34,19 @@ for {
 }
 ```
 
-`NewDecoder` 从任意 `io.Reader` 顺序读取，不做 seek。`ReadPCM` 写入满刻度为 1.0 的交错 `float64` 样本，返回写入的采样帧数。样本不做限幅，可能超出 ±1。缓冲中已交付的采样帧之后的部分可能被改写。`SampleRate` 和 `Channels` 报告流本身的采样率与声道数，因为 gl3d 不做重采样，也不做声道混音。
+`NewDecoder` 从任意 `io.Reader` 顺序读取。`ReadPCM` 写入满刻度为 1.0 的交错 `float64` 样本，返回写入的采样帧数。样本不做限幅，可能超出 ±1。缓冲中已交付的采样帧之后的部分可能被改写。`SampleRate` 和 `Channels` 报告流本身的采样率与声道数，因为 gl3d 不做重采样，也不做声道混音。
+
+### 定位与总长度
+
+```go
+err := d.Seek(ctx, p)     // 下一次 ReadPCM 从第 p 个采样帧开始
+pos := d.Position()       // 下一个要交付的采样帧的序号
+n, err := d.Length(ctx)   // 总采样帧数，未知时为 -1
+```
+
+位置以采样帧计，不含 gapless 裁剪掉的部分。码流完好时，定位之后的输出与从头顺序解码到同一位置的输出逐位相同。往前定位对任何 `io.Reader` 都可用。往回定位要求输入实现 `io.Seeker` 且能够回退（管道不行），否则返回 `ErrNotSeekable`。
+
+码流用 Xing/Info 或 VBRI 声明了帧数时，`Length` 直接算出结果，不做读取。没有声明时，输入实现了 `io.Seeker` 就扫描到流尾数出帧数，否则在解码到结尾之前返回 -1。
 
 ### 跟随格式变化
 

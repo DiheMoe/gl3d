@@ -378,3 +378,130 @@ func streamOnce(t *testing.T, data []byte) [2]fuzzResult {
 	}
 	return results
 }
+
+// tailHash 以 opts 解码 r,返回从第 from 个采样帧起到结尾的采样的哈希与个数。seek 为真
+// 时用 Seek 定位到 from,否则顺序解码并略过前面的采样。解码出错时 ok 为假。
+func tailHash(t *testing.T, r io.Reader, from int64, seek bool, opts ...Option) (hash uint64, count int64, ok bool) {
+	t.Helper()
+	ctx := context.Background()
+	d, err := NewDecoder(ctx, r, opts...)
+	if err != nil {
+		return 0, 0, false
+	}
+	if seek {
+		if err := d.Seek(ctx, from); err != nil {
+			return 0, 0, false
+		}
+		if d.Position() != from {
+			t.Fatalf("Position()=%d after Seek(%d)", d.Position(), from)
+		}
+		from = 0
+	}
+	skip := from * int64(d.Channels())
+	hash = 14695981039346656037
+	buf := make([]float64, 4096)
+	for {
+		n, err := d.ReadPCM(ctx, buf)
+		for _, v := range buf[:n*d.Channels()] {
+			if skip > 0 {
+				skip--
+				continue
+			}
+			hash = (hash ^ math.Float64bits(v)) * 1099511628211
+			count++
+		}
+		if err == io.EOF {
+			return hash, count, true
+		}
+		if err != nil {
+			return 0, 0, false
+		}
+		if n == 0 {
+			t.Fatal("no progress: (0, nil)")
+		}
+	}
+}
+
+// seekOnce 检查定位的性质。严格模式能解完的流上,定位到 pick 选出的位置之后读到结尾,
+// 与顺序解码的后半段逐位相同,Length 等于顺序解码交付的采样帧数。任何输入上,随意
+// 定位、读取与跟随格式变化都不 panic、不卡住、不产生 NaN,宽松模式的 Seek 与 Length 除了
+// 没有音频以外不报错。
+func seekOnce(t *testing.T, data []byte, pick uint64) {
+	ctx := context.Background()
+	if whole := fuzzDecode(t, bytes.NewReader(data), 4096, Strict()); whole.class == "ok" {
+		from := int64(pick % uint64(whole.frames+1))
+		wantHash, wantCount, _ := tailHash(t, bytes.NewReader(data), from, false, Strict())
+		for _, opts := range [][]Option{{Strict()}, {lenient()}} {
+			hash, count, ok := tailHash(t, bytes.NewReader(data), from, true, opts...)
+			if !ok || hash != wantHash || count != wantCount {
+				t.Fatalf("Seek(%d) of %d: ok=%v, %d values, want %d values with the samples of sequential decode", from, whole.frames, ok, count, wantCount)
+			}
+		}
+		d, err := NewDecoder(ctx, bytes.NewReader(data), Strict())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := d.Length(ctx); err != nil || n != whole.frames {
+			t.Fatalf("Length=(%d, %v), sequential decode delivered %d", n, err, whole.frames)
+		}
+	}
+	for _, opts := range [][]Option{{lenient()}, {lenient(), FollowFormat()}, {Strict(), FollowFormat()}} {
+		d, err := NewDecoder(ctx, bytes.NewReader(data), opts...)
+		if err != nil {
+			continue
+		}
+		isLenient := !d.fr.strict
+		buf := make([]float64, 4096)
+		x := pick
+		for step := 0; step < 8; step++ {
+			x = x*6364136223846793005 + 1442695040888963407
+			if err := d.Seek(ctx, int64(x>>33)%400000); err != nil {
+				if isLenient && errClass(err) != "noaudio" {
+					t.Fatalf("lenient Seek: %v", err)
+				}
+				break
+			}
+			for k := 0; k < 2; k++ {
+				n, err := d.ReadPCM(ctx, buf)
+				for _, v := range buf[:n*d.Channels()] {
+					if math.IsNaN(v) || math.IsInf(v, 0) {
+						t.Fatalf("sample is %v", v)
+					}
+				}
+				if errors.Is(err, ErrFormatChanged) {
+					continue
+				}
+				if err != nil {
+					if c := errClass(err); isLenient && err != io.EOF && c != "noaudio" {
+						t.Fatalf("lenient ReadPCM after Seek: %v", err)
+					}
+					break
+				}
+			}
+		}
+		if n, err := d.Length(ctx); isLenient && (err != nil || n < 0) && errClass(err) != "noaudio" {
+			t.Fatalf("lenient Length=(%d, %v)", n, err)
+		}
+	}
+}
+
+func FuzzSeek(f *testing.F) {
+	for i, name := range []string{
+		"short-tone-stereo-44k1-cbr192.mp3",
+		"tone10ms-stereo-44k1-cbr128-lame.mp3",
+		"pluck-stereo-8k-cbr16-lame.mp3",
+		"sine440-jstereo-44k1-cbr128-shine.mp3",
+		"pluck-stereo-16k-cbr48-crc-lame.mp3",
+	} {
+		f.Add(fuzzSeedFile(f, name, 64<<10), uint64(i)*7919+3)
+	}
+	tone := fuzzSeedFile(f, "tone10ms-stereo-44k1-cbr128-lame.mp3", 1<<20)
+	shine := fuzzSeedFile(f, "sine440-jstereo-44k1-cbr128-shine.mp3", 16<<10)
+	f.Add(cat(shine, fuzzSeedFile(f, "sine880-mono-44k1-cbr96-shine.mp3", 16<<10)), uint64(12345)) // 中途换声道数
+	f.Add(cat(tone, id3v2Tag(100), tone), uint64(99))
+	f.Add(repeatFrames(mkHeader(3, 1, 1, 0, 0, 0, 0, 0, 0), 500, 6), uint64(4000)) // free format
+	for i, seed := range resyncSeeds(f) {
+		f.Add(seed, uint64(i)*104729)
+	}
+	f.Fuzz(func(t *testing.T, data []byte, pick uint64) { withLimits(t, func() { seekOnce(t, data, pick) }) })
+}
