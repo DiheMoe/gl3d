@@ -34,7 +34,7 @@ for {
 }
 ```
 
-`ReadPCM` 写入交错的 `float64` 样本，满刻度为 1.0，不做限幅，返回写入的采样帧数。缓冲中已交付的采样帧之后的部分可能被改写。`SampleRate` 与 `Channels` 是输出的采样率与声道数。
+`ReadPCM` 写入交错的 `float64` 采样，满刻度为 1.0，不做限幅，返回写入的采样帧数。
 
 ### 定位与总长度
 
@@ -44,7 +44,7 @@ pos := d.Position()       // 下一个要交付的采样帧的序号
 n, err := d.Length(ctx)   // 总采样帧数，未知时为 -1
 ```
 
-位置以采样帧计，不含 gapless 裁剪掉的部分。往前定位支持任何 `io.Reader`，往回定位需要能够回退的 `io.Seeker`，否则返回 `ErrNotSeekable`。码流没有声明帧数时，`Length` 扫描到流尾，输入不能回退则返回 -1。
+位置以采样帧计，不含 gapless 裁剪掉的部分。目标在当前位置之后时，任何 `io.Reader` 都可以定位。目标在当前位置之前时，输入须是能够回退的 `io.Seeker`，否则返回 `ErrNotSeekable`。码流没有声明帧数时，`Length` 扫描到流尾，输入不能回退则返回 -1。
 
 ### 跟随格式变化
 
@@ -62,7 +62,7 @@ if errors.Is(err, gl3d.ErrFormatChanged) {
 
 ## 输入与解码模式
 
-默认是宽松模式，跳过或容错流中的异常。传入 `gl3d.Strict()` 则把这些异常作为错误返回。
+默认是宽松模式，遇到流中的异常时跳过或容错处理。传入 `gl3d.Strict()` 则把这些异常作为错误返回。
 
 | 输入 | 宽松模式（默认） | 严格模式 |
 |---|---|---|
@@ -104,6 +104,44 @@ if errors.Is(err, gl3d.ErrFormatChanged) {
 严格模式报错的问题，宽松模式记入 `Decoder.Report`，`Report.Clean` 随之返回 false。宽松模式丢弃了数据而一个帧也没有解出时，返回 `ErrNoAudio`。
 
 严格模式下，开头的标签、首帧帧头与 Xing/Info/VBRI 头里的问题由 `NewDecoder` 返回，其余由 `ReadPCM` 返回。
+
+## 性能
+
+### 解码速度
+
+解码 5 分钟的 128 kbps 立体声 MP3（语料中的 `dense5min-stereo-44k1-cbr128-lame.mp3`），速度以实时的倍数计：
+
+| 解码器 | 语言 | SIMD | Ryzen AI 9 HX 370 | Ryzen 9 9950X3D | Apple M4 |
+|---|---|---|---|---|---|
+| gl3d | Go | 无 | 1660× | 2110× | 2410× |
+| korandiz/mpa v1.0.0 | Go | 无 | 480× | 600× | 540× |
+| hajimehoshi/go-mp3 v0.3.4 | Go | 无 | 130× | 170× | 160× |
+| minimp3 48e3a08 | C | x86 SSE，Arm NEON | 2190× | 2720× | 3740× |
+| minimp3 48e3a08 | C | 关闭（`-DMINIMP3_NO_SIMD`） | 1520× | 1790× | 2630× |
+| mpg123 1.33.7 | C | x86 AVX，Arm NEON64 解码器 | 2160× | 2630× | 2840× |
+| mpg123 1.33.7 | C | 关闭（generic 解码器） | 1230× | 1630× | 2560× |
+| FFmpeg 9.1（mp3float） | C | 按 CPU 选择 | 2720× | 3040× | 2630× |
+| FFmpeg 9.1（mp3float） | C | 关闭（`av_force_cpu_flags(0)`） | 1960× | 1860× | 1970× |
+
+go-mp3 只能输出 16 位整数，其余解码器都输出浮点采样。输入预先读入内存，只计解码时间，五轮取中位数。Go 为 1.27.4，`GOMAXPROCS=1`。C 解码器都从源码编译。
+
+| CPU | 系统 | C 编译器与选项 | 固定核心 |
+|---|---|---|---|
+| Ryzen AI 9 HX 370 | CachyOS | GCC 16，`-O3 -march=x86-64` | Zen 5 核心的一个逻辑核 |
+| Ryzen 9 9950X3D | Debian 12（Windows 11 的 WSL2） | GCC 12，`-O3 -march=x86-64` | WSL2 虚拟机的一个逻辑核 |
+| Apple M4 | macOS 26.5 | Apple clang 21，`-O3` | 不固定 |
+
+### 内存
+
+用三个 Go 解码器分别解码上面的文件，从创建输入到解码结束在堆上分配的内存：
+
+| 解码器 | 分配的字节数 | 分配次数 |
+|---|---|---|
+| gl3d | 75 KiB | 4 |
+| korandiz/mpa v1.0.0 | 228 KiB | 11,489 |
+| hajimehoshi/go-mp3 v0.3.4 | 613 MiB | 1,581,377 |
+
+gl3d 解码过程中不分配内存。
 
 ## 许可证
 

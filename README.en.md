@@ -2,7 +2,7 @@
 
 [中文](README.md)
 
-Pure-Go MPEG Layer III (MP3) decoder — MPEG-1, MPEG-2 and MPEG-2.5, streaming, standard library only, MIT licensed.
+Pure-Go streaming MPEG Layer III (MP3) decoder. Supports MPEG-1, MPEG-2 and MPEG-2.5, depends only on the standard library, MIT licensed.
 
 ## Installation
 
@@ -34,7 +34,7 @@ for {
 }
 ```
 
-`ReadPCM` writes interleaved `float64` samples at full scale 1.0, without clipping, and returns the number of sample frames it wrote. The part of the buffer after the delivered sample frames may be overwritten. `SampleRate` and `Channels` give the output sample rate and channel count.
+`ReadPCM` writes interleaved `float64` samples at full scale 1.0, without clipping, and returns the number of sample frames it wrote.
 
 ### Seeking and length
 
@@ -104,6 +104,44 @@ Decoding is lenient by default and skips or conceals problems in the stream. Wit
 Problems that strict mode returns as errors are recorded in `Decoder.Report` in lenient mode, and `Report.Clean` then returns false. Lenient mode returns `ErrNoAudio` when it has dropped data and decoded no frame.
 
 In strict mode, problems in the leading tags, the first frame header and the Xing/Info/VBRI header are returned by `NewDecoder`, the rest by `ReadPCM`.
+
+## Performance
+
+### Decoding speed
+
+Decoding a 5-minute 128 kbps stereo MP3 (`dense5min-stereo-44k1-cbr128-lame.mp3` in the corpus), in multiples of real time:
+
+| Decoder | Language | SIMD | Ryzen AI 9 HX 370 | Ryzen 9 9950X3D | Apple M4 |
+|---|---|---|---|---|---|
+| gl3d | Go | none | 1660× | 2110× | 2410× |
+| korandiz/mpa v1.0.0 | Go | none | 480× | 600× | 540× |
+| hajimehoshi/go-mp3 v0.3.4 | Go | none | 130× | 170× | 160× |
+| minimp3 48e3a08 | C | x86 SSE, Arm NEON | 2190× | 2720× | 3740× |
+| minimp3 48e3a08 | C | off (`-DMINIMP3_NO_SIMD`) | 1520× | 1790× | 2630× |
+| mpg123 1.33.7 | C | x86 AVX, Arm NEON64 decoder | 2160× | 2630× | 2840× |
+| mpg123 1.33.7 | C | off (generic decoder) | 1230× | 1630× | 2560× |
+| FFmpeg 9.1 (mp3float) | C | chosen by CPU | 2720× | 3040× | 2630× |
+| FFmpeg 9.1 (mp3float) | C | off (`av_force_cpu_flags(0)`) | 1960× | 1860× | 1970× |
+
+go-mp3 only writes 16-bit integers. The other decoders write floating-point samples. The input is read into memory beforehand, only decoding is timed, and each figure is the median of five rounds. Go is 1.27.4 with `GOMAXPROCS=1`. The C decoders are built from source.
+
+| CPU | OS | C compiler and flags | Core pinning |
+|---|---|---|---|
+| Ryzen AI 9 HX 370 | CachyOS | GCC 16, `-O3 -march=x86-64` | one logical CPU of a Zen 5 core |
+| Ryzen 9 9950X3D | Debian 12 in WSL2 on Windows 11 | GCC 12, `-O3 -march=x86-64` | one logical CPU of the WSL2 VM |
+| Apple M4 | macOS 26.5 | Apple clang 21, `-O3` | none |
+
+### Memory
+
+Heap memory allocated while each Go decoder decodes the file above, from creating the input to the end:
+
+| Decoder | Bytes allocated | Allocations |
+|---|---|---|
+| gl3d | 75 KiB | 4 |
+| korandiz/mpa v1.0.0 | 228 KiB | 11,489 |
+| hajimehoshi/go-mp3 v0.3.4 | 613 MiB | 1,581,377 |
+
+gl3d does not allocate while decoding.
 
 ## License
 
